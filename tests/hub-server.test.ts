@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { buildHubLaunchAgentPlist, HUB_LAUNCH_AGENT_LABEL } from '../src/hub/deploy-templates.js'
 import { HubServer } from '../src/hub/server.js'
@@ -68,6 +68,25 @@ describe('HubServer & LaunchAgent deployment', () => {
   afterEach(async () => {
     await hub.stop()
     await rm(tmpRoot, { recursive: true, force: true })
+  })
+
+  it('shares concurrent widget reads and starts a fresh read after completion', async () => {
+    const read = vi.spyOn(hub.store, 'readSessions').mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 100))
+      return []
+    })
+    const get = async (part: string) => {
+      const res = await fetch(baseUrl + '/codeburn-' + part, {
+        headers: { Authorization: 'Bearer ' + hub.getWidgetAccessKey() },
+      })
+      expect(res.status).toBe(200)
+      return (await res.json() as { updatedAt: string }).updatedAt
+    }
+    const stamps = await Promise.all(['snapshot', 'usage', 'quota'].map(get))
+    expect(new Set(stamps).size).toBe(1)
+    expect(read).toHaveBeenCalledTimes(1)
+    await get('snapshot')
+    expect(read).toHaveBeenCalledTimes(2)
   })
 
   it('enforces 401 on unauthenticated registration, device routes, widget routes, and credential boundaries', async () => {

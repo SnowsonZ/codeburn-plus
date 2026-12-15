@@ -452,3 +452,24 @@ test('install-mac.mjs rejects --remote-hub when neither --access-key nor --key-f
   assert.equal(failed, true)
   assert.match(stderr, /access-key|key-file/i)
 })
+
+test('staggered widgets target the same quarter hour and retry stale data sooner', () => {
+  const next = runInNewContext('(() => {' + functions + '; return nextRefresh })()')
+  const time = m => Date.UTC(2026, 11, 15, 6, m)
+  for (const minute of [1, 4, 12]) {
+    assert.equal(+next(time(minute), new Date(time(0)).toISOString(), null), time(15))
+  }
+  assert.equal(+next(time(2), null, '显示缓存'), time(5))
+  assert.equal(+next(time(22), new Date(time(0)).toISOString(), null), time(25))
+})
+
+test('nearby widgets reuse a fresh snapshot while manual runs still fetch', async () => {
+  const c = client(settings)
+  const stamp = new Date(Date.now() - 10000).toISOString()
+  c.pending.push(ok(fixture(stamp, 5)))
+  await c.api.loadData('today', true)
+  assert.equal((await c.api.loadData('quota', true)).updatedAt, stamp)
+  assert.equal(c.urls.length, 1)
+  c.pending.push(ok(fixture(new Date().toISOString(), 9)))
+  assert.equal((await c.api.loadData('today')).data.agents[0].tokens, 9)
+})

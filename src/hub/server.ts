@@ -310,6 +310,28 @@ export class HubServer {
       .sort((a, b) => a.name.localeCompare(b.name))
   }
 
+  private widgetSnapshotInFlight?: Promise<ReturnType<typeof buildWidgetSnapshotV2>>
+
+  private async buildWidgetSnapshot() {
+    const [sessions, quotaSnapshots, devices, localExtra] = await Promise.all([
+      this.store.readSessions(),
+      this.store.readQuotaSnapshots(),
+      this.listEnrichedDevices(),
+      this.localQuotaProvider ? this.localQuotaProvider().catch(() => []) : Promise.resolve([]),
+    ])
+
+    const config = await readConfig().catch(() => ({} as Awaited<ReturnType<typeof readConfig>>))
+    const singlePolicy = config.singleAccountProviders ? await loadSingleAccountPolicy(config, this.store, 'local', [], sessions) : undefined
+    if (singlePolicy) {
+      for (const q of localExtra) singlePolicy.observe(q.deviceId, q.provider, q.accountId)
+    }
+    return buildWidgetSnapshotV2({
+      sessions: singlePolicy ? sessions.map(s => singlePolicy.projectSession(s, 'local')) : sessions,
+      quotaSnapshots: projectAntigravityQuota([...quotaSnapshots, ...localExtra], config),
+      devices,
+    })
+  }
+
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', `http://${req.headers.host || '127.0.0.1'}`)
     const pathname = url.pathname
@@ -642,23 +664,11 @@ export class HubServer {
         return
       }
 
-      const [sessions, quotaSnapshots, devices, localExtra] = await Promise.all([
-        this.store.readSessions(),
-        this.store.readQuotaSnapshots(),
-        this.listEnrichedDevices(),
-        this.localQuotaProvider ? this.localQuotaProvider().catch(() => []) : Promise.resolve([]),
-      ])
-
-      const config = await readConfig().catch(() => ({} as Awaited<ReturnType<typeof readConfig>>))
-      const singlePolicy = config.singleAccountProviders ? await loadSingleAccountPolicy(config, this.store, 'local', [], sessions) : undefined
-      if (singlePolicy) {
-        for (const q of localExtra) singlePolicy.observe(q.deviceId, q.provider, q.accountId)
-      }
-      const fullSnapshot = buildWidgetSnapshotV2({
-        sessions: singlePolicy ? sessions.map(s => singlePolicy.projectSession(s, 'local')) : sessions,
-        quotaSnapshots: projectAntigravityQuota([...quotaSnapshots, ...localExtra], config),
-        devices,
+      // Only share work in progress. Filtering stays local to each authenticated request.
+      this.widgetSnapshotInFlight ??= this.buildWidgetSnapshot().finally(() => {
+        this.widgetSnapshotInFlight = undefined
       })
+      const fullSnapshot = await this.widgetSnapshotInFlight
       const filtered = filterWidgetSnapshotV2(fullSnapshot, {
         device: url.searchParams.get('device'),
         account: url.searchParams.get('account'),

@@ -76,7 +76,6 @@ const coverColors = light ? ['#dcd4c8','#d2c9bc','#d9cdc0','#cfc4b4','#d7ccbe','
   : ['#837168','#716159','#998579','#a7917f','#7f6c62','#957f70']
 const inset = 11
 const railWidth = 42
-const refreshInterval = 15 * 60 * 1000
 
 // Medium width, small edge, large height, in portrait points.
 const widgetSizes = {
@@ -574,11 +573,25 @@ function snapshotCache(disk, url) {
   }
 }
 
-async function loadData(card) {
+function nextRefresh(now, updatedAt, status) {
+  const minute = 60000
+  const interval = status || !updatedAt || now - Date.parse(updatedAt) > 20 * minute
+    ? 5 * minute : 15 * minute
+  return new Date((Math.floor(now / interval) + 1) * interval)
+}
+
+async function loadData(card, inWidget = false) {
   if (!settings) return { data: null, status: '请先导入已配置的脚本', filterBadge: null }
   const url = endpoint('/codeburn-snapshot', snapshotQueryString())
   const cache = snapshotCache(FileManager.local(), url)
   const part = card === 'quota' ? 'quota' : 'usage'
+  if (inWidget) {
+    const shared = cache.read()
+    const age = Date.now() - Date.parse(shared?.updatedAt)
+    if (age >= 0 && age < 90000 && (part === 'quota' || shared.usage.day === calendarKey(Date.now()))) {
+      return { data: shared[part], updatedAt: shared.updatedAt, status: null, filterBadge: resolveFilterBadge(shared) }
+    }
+  }
   try {
     const request = privateRequest(url)
     const value = await request.loadJSON()
@@ -674,6 +687,7 @@ async function readVinyl(usage) {
   } catch {}
   try {
     const request = privateRequest(url)
+    request.timeoutInterval = 2
     const image = await request.loadImage()
     if (request.response.statusCode !== 200 || image.size.width !== 444 || image.size.height !== 444) return null
     try { disk.writeImage(file, image) } catch {}
@@ -928,7 +942,7 @@ function widgetSurface(widget, width, height, art, usage) {
 function vinylWidget(card, data, updatedAt, status, now, family, art, filterBadge = null) {
   const widget = new ListWidget()
   widget.spacing = 0
-  widget.refreshAfterDate = new Date(now + refreshInterval)
+  widget.refreshAfterDate = nextRefresh(now, updatedAt, status)
   widget.url = URLScheme.forRunningScript()
   const [width, height] = widgetSize(family)
   const contentWidth = width - 2 * inset
@@ -967,8 +981,18 @@ function vinylWidget(card, data, updatedAt, status, now, family, art, filterBadg
 
 const card = settings?.card ?? 'quota'
 const family = config.runsInWidget ? config.widgetFamily : card === 'quota' ? 'large' : 'small'
-const { data, updatedAt, status, filterBadge } = await loadData(card)
-const art = card === 'today' ? await readVinyl(data) : null
+let { data, updatedAt, status, filterBadge } = await loadData(card, config.runsInWidget)
+let art = null
+if (card === 'today' && data) {
+  art = await readVinyl(data)
+  const latest = snapshotCache(FileManager.local(), endpoint('/codeburn-snapshot', snapshotQueryString())).read()
+  if (latest && Date.parse(latest.updatedAt) > Date.parse(updatedAt)) {
+    data = latest.usage
+    updatedAt = latest.updatedAt
+    filterBadge = resolveFilterBadge(latest)
+    status = null
+  }
+}
 const now = Date.now()
 const widget = vinylWidget(card, data, updatedAt, status, now, family, art, filterBadge)
 if (config.runsInWidget) Script.setWidget(widget)
