@@ -211,8 +211,8 @@ function quotaReportToSnapshots(
   for (const row of report.providers) {
     if (!row.available && row.windows.length === 0 && !row.error) continue
     const acct = accountByProvider.get(row.id)
-    const accountId = acct?.id ?? `${row.id}-unidentified-${device.id}`
-    const accountLabel = acct?.label ?? (row.plan ? `${row.name} (${row.plan})` : row.name)
+    const accountId = acct?.id ?? row.accountId ?? `${row.id}-unidentified-${device.id}`
+    const accountLabel = acct?.label ?? (row.id === 'opencode' ? 'OpenCode Go' : row.plan ? `${row.name} (${row.plan})` : row.name)
     const details = row.windows.map(w => ({
       label: w.label,
       percent: w.usedPct / 100,

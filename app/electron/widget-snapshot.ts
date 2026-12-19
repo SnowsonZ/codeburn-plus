@@ -6,7 +6,7 @@ import { atomicWriteSecureFile, readSecureFile } from './quota/security'
 import type { QuotaProvider, QuotaWindow } from './quota/types'
 
 export const WIDGET_EXTENSION_ID = 'local.codeburn.bigmodel.widgets'
-export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity'] as const
+export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity', 'opencode'] as const
 export const WIDGET_QUOTA_AGENTS = ['codex', 'zcode'] as const
 const PROBE_INTERVAL_MS = 30_000
 const SNAPSHOT_INTERVAL_MS = 5 * 60_000
@@ -117,6 +117,14 @@ function isWidgetAgent(value: string): value is Agent {
   return (WIDGET_AGENTS as readonly string[]).includes(value)
 }
 
+const OPTIONAL_QUOTA_AGENTS = ['antigravity', 'opencode'] as const
+function isOptionalQuotaAgent(value: string): value is typeof OPTIONAL_QUOTA_AGENTS[number] {
+  return (OPTIONAL_QUOTA_AGENTS as readonly string[]).includes(value)
+}
+function maxQuotaWindows(agent: Agent): number {
+  return agent === 'antigravity' ? 24 : agent === 'opencode' ? 3 : 2
+}
+
 function dayKey(date: Date): string {
   return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
     .map(value => String(value).padStart(2, '0')).join('-')
@@ -177,8 +185,11 @@ export function makeWidgetUsage(reports: readonly unknown[], now: Date): WidgetU
 }
 
 export function makeWidgetQuota(rows: readonly QuotaProvider[], now: Date, previous?: WidgetQuota | null): WidgetQuota {
-  const ids = rows.some(row => row.provider === 'antigravity' && row.source === 'antigravity-cli'
-    && row.connection === 'connected' && !row.rateLimited) ? WIDGET_AGENTS : WIDGET_QUOTA_AGENTS
+  const base: Agent[] = rows.some(row => row.provider === 'antigravity' && row.source === 'antigravity-cli'
+    && row.connection === 'connected' && !row.rateLimited)
+    ? [...WIDGET_AGENTS].filter(id => id !== 'opencode')
+    : [...WIDGET_QUOTA_AGENTS]
+  const ids: Agent[] = rows.some(row => row.provider === 'opencode') ? [...base, 'opencode'] : base
   return {
     updatedAt: now.toISOString(),
     agents: ids.map(id => {
@@ -195,7 +206,7 @@ export function makeWidgetQuota(rows: readonly QuotaProvider[], now: Date, previ
         && Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1)
       const unique = new Map(valid.map(window => [window.label, window]))
       const windows = [...unique.values()]
-        .slice(0, id === 'antigravity' ? 24 : 2)
+        .slice(0, maxQuotaWindows(id))
         .map(window => ({
           label: window.label.slice(0, 120),
           percent: window.percent,
@@ -370,7 +381,7 @@ async function readMirrorOverlay(mirrorsDir: string, windowDaySet: Set<string>, 
           const seen = new Set<string>()
           const windows = rawWindows
             .filter(w => w && typeof w.label === 'string' && w.label.trim() && Number.isFinite(w.percent) && !seen.has(w.label) && (seen.add(w.label), true))
-            .slice(0, q.provider === 'antigravity' ? 24 : 2)
+            .slice(0, maxQuotaWindows(q.provider))
             .map(w => ({
               label: w.label.slice(0, 120),
               percent: w.percent > 1 ? Math.max(0, Math.min(1, w.percent / 100)) : Math.max(0, Math.min(1, w.percent)),
@@ -518,6 +529,7 @@ export function buildWidgetSnapshotV2(params: {
   // Local quota entries
   const allQuotaEntries: WidgetQuotaEntry[] = []
   for (const agentRow of localQuota.agents) {
+    if (agentRow.windows.length === 0) continue
     const matchingRows = quotaRows.filter(q => q.provider === agentRow.id)
     if (matchingRows.length === 1 && WIDGET_KEYCHAIN_PENDING in matchingRows[0]!) continue
     if (matchingRows.length <= 1) {
@@ -554,7 +566,7 @@ export function buildWidgetSnapshotV2(params: {
           updatedAt: row.updatedAt || updatedAt,
           ...(row.connection === 'stale' ? { stale: true as const } : {}),
           ...(row.planLabel !== undefined ? { planLabel: row.planLabel } : {}),
-          windows: [...unique.values()].slice(0, agentRow.id === 'antigravity' ? 24 : 2),
+          windows: [...unique.values()].slice(0, maxQuotaWindows(agentRow.id)),
         })
       }
     }
@@ -605,7 +617,10 @@ export function buildWidgetSnapshotV2(params: {
   }
 
   // Keep legacy `quota.agents` aligned with deduped entries (preserving required order)
-  const quotaAgentIds = entries.some(e => e.agent === 'antigravity') ? WIDGET_AGENTS : WIDGET_QUOTA_AGENTS
+  const hasOpenCode = entries.some(e => e.agent === 'opencode') || localQuota.agents.some(a => a.id === 'opencode')
+  const quotaAgentIds: readonly Agent[] = entries.some(e => e.agent === 'antigravity')
+    ? WIDGET_AGENTS
+    : hasOpenCode ? [...WIDGET_QUOTA_AGENTS, 'opencode'] : WIDGET_QUOTA_AGENTS
   const quotaAgents = quotaAgentIds.map(id => {
     const matching = entries.filter(e => e.agent === id)
     if (matching.length === 0) {
@@ -674,13 +689,13 @@ function invalidQuotaRow(row: QuotaProvider, diagnostic?: WidgetDiagnostic): boo
     return collision
   })
   if (invalid) return true
-  if (byWireLabel.size <= (id === 'antigravity' ? 24 : 2)) return false
+  if (byWireLabel.size <= maxQuotaWindows(id)) return false
   reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_windows', provider: id })
   return true
 }
 
 function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: WidgetDiagnostic): WidgetQuota | null {
-  const required = rows.filter(row => row?.provider !== 'antigravity')
+  const required = rows.filter(row => row?.provider !== 'antigravity' && row?.provider !== 'opencode')
   if (WIDGET_QUOTA_AGENTS.some(id => required.filter(row => row?.provider === id).length < 1)) {
     reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_providers' })
     return null
@@ -689,8 +704,13 @@ function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: W
     return null
   }
 
-  const optional = rows.filter(row => row?.provider === 'antigravity')
-  const validOptional = optional.filter(row => !invalidQuotaRow(row, diagnostic))
+  const optional = rows.filter(row => row?.provider !== undefined && isOptionalQuotaAgent(row.provider))
+  const validOptional = optional.filter(row => {
+    // OpenCode can be absent while the app is closed; keep an empty row so the
+    // widget still shows the agent as unavailable instead of failing the round.
+    if (row.provider === 'opencode' && row.connection === 'disconnected' && row.primary === null && row.details.length === 0) return true
+    return !invalidQuotaRow(row, diagnostic)
+  })
   return makeWidgetQuota([...required, ...validOptional], now)
 }
 

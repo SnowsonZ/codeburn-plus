@@ -6,6 +6,7 @@ import { createHubQuotaSampler, quotaSamplesForSync, startHubSyncer, type HubSyn
 import { fetchAntigravityCliQuota } from './quota/antigravity-cli'
 import { createWidgetQuotaReader } from './quota/widget-refresh'
 import { fetchZcodeQuota } from './quota/zcode'
+import { fetchOpenCodeQuota } from './quota/opencode'
 import { reportWidgetDiagnostic, startWidgetSnapshots, type WidgetDiagnostic } from './widget-snapshot'
 
 /** One owner runs the same collectors in the UI or the independent agent. */
@@ -51,7 +52,8 @@ export function startBackgroundWork(options: {
       return spawnCli(args, opts)
     },
       createWidgetQuotaReader({ diagnostic, antigravitySample: antigravity.latest,
-        pollAntigravity: signal => fetchAntigravityCliQuota(signal, true) }), { diagnostic, cadenceMs: options.widgetCadenceMs })
+        pollAntigravity: signal => fetchAntigravityCliQuota(signal, true),
+        pollOpenCode: signal => fetchOpenCodeQuota({ signal }) }), { diagnostic, cadenceMs: options.widgetCadenceMs })
   } else {
     reportWidgetDiagnostic(diagnostic, { stage: 'startup', result: 'unsupported' })
   }

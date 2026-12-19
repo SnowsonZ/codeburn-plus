@@ -4,7 +4,7 @@ import type { SessionSummary } from '../types.js'
 import { dedupeQuotaSnapshots } from './quota-dedup.js'
 import type { DeviceRegistration, QuotaSnapshotRecord, WidgetQuotaEntry } from './types.js'
 
-export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity'] as const
+export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity', 'opencode'] as const
 export type WidgetAgentId = typeof WIDGET_AGENTS[number]
 
 export type WidgetUsageRecord = {

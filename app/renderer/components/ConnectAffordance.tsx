@@ -18,6 +18,7 @@ const LOGIN: Record<QuotaProvider['provider'], { command?: string; hintKey?: str
   antigravity: { noteKey: 'shell.connect.antigravity.note' },
   kimi: { command: 'kimi', hintKey: 'shell.connect.signInPrompt' },
   zcode: { noteKey: 'shell.connect.zcode.note' },
+  opencode: { noteKey: 'shell.connect.opencode.note' },
   grokbot: { noteKey: 'shell.connect.grokbot.note' },
 }
 

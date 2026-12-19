@@ -21,6 +21,7 @@ type Options = {
   diagnostic?: WidgetDiagnostic
   readKey?: () => Promise<string | null>
   pollZcode?: (signal: AbortSignal, readKey: () => Promise<string | null>) => Promise<Result>
+  pollOpenCode?: (signal: AbortSignal) => Promise<Result>
 }
 
 const defaults: Options = {
@@ -39,7 +40,7 @@ const defaults: Options = {
 }
 
 export function createWidgetQuotaReader(options: Partial<Options> = {}): (signal: AbortSignal) => Promise<QuotaProvider[]> {
-  const { poll, pollAntigravity, antigravitySample, readBackoff, now, timeoutMs, diagnostic } = { ...defaults, ...options }
+  const { poll, pollAntigravity, pollOpenCode, antigravitySample, readBackoff, now, timeoutMs, diagnostic } = { ...defaults, ...options }
   // Only admission/backoff survives a round, never credentials or previous quota
   // values. In particular, an uncancellable native decrypt cannot spawn a second
   // pending dialog or have its late result reused in the next round.
@@ -129,11 +130,22 @@ export function createWidgetQuotaReader(options: Partial<Options> = {}): (signal
               connection: 'connected' as const, primary: sample.windows[0]!, details: sample.windows,
               updatedAt: sample.updatedAt, planLabel: null, footerLines: [] }
           : null
-        const [rows, optional] = await Promise.all([
+        const openCodeTask = pollOpenCode
+          ? pollOpenCode(signal).then(result => {
+              const { quota, retryAfterSeconds } = result
+              if (typeof retryAfterSeconds === 'number' && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) return null
+              if (quota.provider !== 'opencode' || quota.rateLimited) return null
+              if (quota.connection === 'connected') return quota
+              if (quota.connection === 'disconnected' && quota.primary === null && quota.details.length === 0) return quota
+              return null
+            }).catch(() => null)
+          : Promise.resolve(null)
+        const [rows, optional, opencode] = await Promise.all([
           required,
           cached ?? pollAntigravity?.(signal).catch(() => null),
+          openCodeTask,
         ])
-        return optional ? [...rows, optional] : rows
+        return [...rows, ...(optional ? [optional] : []), ...(opencode ? [opencode] : [])]
       })()])
     } finally {
       if (diagnostic && timeout.aborted && signal.reason === timeout.reason) {

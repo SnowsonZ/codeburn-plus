@@ -13,13 +13,14 @@ private func copy(_ chinese: String, _ english: String) -> String {
 }
 
 private enum Agent: String, Decodable, CaseIterable {
-    case codex, zcode, antigravity
+    case codex, zcode, antigravity, opencode
 
     var name: String {
         switch self {
         case .codex: "Codex"
         case .zcode: "ZCode"
         case .antigravity: "Antigravity"
+        case .opencode: "OpenCode"
         }
     }
 
@@ -28,7 +29,12 @@ private enum Agent: String, Decodable, CaseIterable {
         case .codex: Color(rgb: 0x06b6d4)
         case .zcode: Color(rgb: 0x4387fb)
         case .antigravity: Color(rgb: 0xd946ef)
+        case .opencode: Color(rgb: 0x5b835b)
         }
+    }
+
+    var maxQuotaWindows: Int {
+        self == .antigravity ? 24 : self == .opencode ? 3 : 2
     }
 }
 
@@ -94,12 +100,21 @@ private struct UsageSnapshot: Decodable {
 }
 
 private enum QuotaPeriod {
-    case fiveHours, weekly
+    case fiveHours, weekly, monthly
 
     var title: String {
         switch self {
         case .fiveHours: copy("5 小时", "5h")
         case .weekly: copy("每周", "Week")
+        case .monthly: copy("每月", "Month")
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .fiveHours: "5h"
+        case .weekly: copy("周", "W")
+        case .monthly: copy("月", "M")
         }
     }
 }
@@ -114,16 +129,28 @@ private struct QuotaWindow: Decodable {
         case "5-hour": copy("5 小时", "5h")
         case "Weekly": copy("每周", "Week")
         case "Session": copy("会话", "Session")
+        case "Monthly": copy("每月", "Month")
         default: label
         }
     }
 
     var remaining: Double { min(1, max(0, 1 - percent)) }
 
+    var customBadge: String {
+        switch label {
+        case "5-hour": "5h"
+        case "Weekly": copy("周", "W")
+        case "Monthly": copy("月", "M")
+        case "Session": copy("会话", "S")
+        default: String(label.prefix(2))
+        }
+    }
+
     var accountPeriod: QuotaPeriod? {
         switch label {
         case "5-hour": .fiveHours
         case "Weekly": .weekly
+        case "Monthly": .monthly
         default: nil
         }
     }
@@ -143,11 +170,13 @@ private struct QuotaWindow: Decodable {
             switch period {
             case "5h", "5 hour", "five hour": return .fiveHours
             case "week", "weekly": return .weekly
+            case "mo", "month", "monthly": return .monthly
             default: return nil
             }
         }
         if period.contains("five hour") || period.contains("5 hour") { return .fiveHours }
         if period.contains("weekly") { return .weekly }
+        if period.contains("monthly") || period.contains("month") { return .monthly }
         return nil
     }
 
@@ -165,7 +194,7 @@ private struct QuotaAgent: Decodable {
 
     func preferredWindow(atCommit date: Date?) -> QuotaWindow? {
         let atCommit = date.map { date in windows.filter { $0.isActive(at: date) } } ?? windows
-        return (id == .antigravity ? atCommit.min { $0.remaining < $1.remaining } : atCommit.first) ?? windows.first
+        return (id == .antigravity || id == .opencode ? atCommit.min { $0.remaining < $1.remaining } : atCommit.first) ?? windows.first
     }
 }
 
@@ -189,7 +218,12 @@ private struct ModelQuotaRow: Identifiable {
     let group: String
     var fiveHours: QuotaWindow? = nil
     var weekly: QuotaWindow? = nil
+    var monthly: QuotaWindow? = nil
     var standalone: QuotaWindow? = nil
+
+    var windows: [QuotaWindow] {
+        [fiveHours, weekly, monthly].compactMap { $0 } + [standalone].compactMap { $0 }
+    }
 }
 
 private func modelQuotaRows(_ windows: [QuotaWindow]) -> [ModelQuotaRow] {
@@ -210,6 +244,7 @@ private func modelQuotaRows(_ windows: [QuotaWindow]) -> [ModelQuotaRow] {
         switch period {
         case .fiveHours: rows[index].fiveHours = window
         case .weekly: rows[index].weekly = window
+        case .monthly: rows[index].monthly = window
         }
     }
     return rows
@@ -232,7 +267,7 @@ private struct Snapshot: Decodable {
     let quota: QuotaSnapshot?
 
     private static func validWindows(_ windows: [QuotaWindow], for agent: Agent) -> Bool {
-        !windows.isEmpty && windows.count <= (agent == .antigravity ? 24 : 2) &&
+        !windows.isEmpty && windows.count <= agent.maxQuotaWindows &&
             Set(windows.map(\.label)).count == windows.count && windows.allSatisfy { window in
                 window.label.utf16.count <= 120 && window.percent.isFinite &&
                     (0...1).contains(window.percent) && (window.resetsAt == nil || parseDate(window.resetsAt) != nil)
@@ -395,7 +430,7 @@ private struct Snapshot: Decodable {
 
     static func sample(now: Date) -> Self {
         let updated = now.ISO8601Format()
-        let counts = [29_400_000, 12_800_000, 760_000]
+        let counts = [29_400_000, 12_800_000, 760_000, 18_300_000]
         let agents = zip(Agent.allCases, counts).map { id, tokens in
             UsageAgent(id: id, tokens: tokens, input: tokens - 1_000, cached: tokens * 9 / 10)
         }
@@ -411,6 +446,11 @@ private struct Snapshot: Decodable {
             QuotaAgent(id: .zcode, windows: [
                 QuotaWindow(label: "Weekly", percent: 0.66, resetsAt: nil),
                 QuotaWindow(label: "5-hour", percent: 0.01, resetsAt: nil),
+            ]),
+            QuotaAgent(id: .opencode, windows: [
+                QuotaWindow(label: "5-hour", percent: 0, resetsAt: nil),
+                QuotaWindow(label: "Weekly", percent: 0.49, resetsAt: nil),
+                QuotaWindow(label: "Monthly", percent: 0.24, resetsAt: nil),
             ]),
         ]
         return .init(version: 1, updatedAt: updated, usage: .init(day: dayKey(now), updatedAt: updated, agents: agents, days: week),
@@ -575,7 +615,7 @@ private enum Card: String {
 
     var description: String {
         switch self {
-        case .today: copy("三款 Agent 的用量和缓存命中率。", "Tokens and cache hits for your three agents.")
+        case .today: copy("四款 Agent 的用量和缓存命中率。", "Tokens and cache hits for your four agents.")
         case .trend: copy("最近 7 天的用量。", "Tokens used over the last seven days.")
         case .quota: copy("各 Agent 的套餐窗口及剩余比例。", "Remaining percentage for each agent’s plan windows.")
         }
@@ -729,7 +769,7 @@ private struct QuotaGridMetrics {
     let modelLimit: Int
 
     init(height: CGFloat, large: Bool, accountRows: Int, modelRows: Int, hasAntigravity: Bool) {
-        headingHeight = large ? 17 : 12
+        headingHeight = 0
         let budget = max(0, height - headingHeight)
         let providerRow = hasAntigravity ? 1 : 0
         let dividerCount = hasAntigravity && modelRows > 0 ? 1 : 0
@@ -749,10 +789,12 @@ private struct QuotaGridMetrics {
         rowHeight = max(0, min(large ? 38 : 28, floor(remaining / dataRows)))
     }
 
-    var valueSize: CGFloat { min(16, max(7, floor(rowHeight * 0.76))) }
-    var valueWidth: CGFloat { max(26, ceil(valueSize * 2.45 + 7)) }
+    var valueSize: CGFloat { min(12, max(8, floor(rowHeight * 0.58))) }
+    var valueWidth: CGFloat { max(26, ceil(valueSize * 2.45 + 6)) }
     var iconSize: CGFloat { min(21, max(7, rowHeight - 2)) }
-    var cassetteHeight: CGFloat { min(max(1, rowHeight - 1), round(valueSize * 1.4)) }
+    var cassetteHeight: CGFloat { min(max(1, rowHeight - 1), round(min(16, max(7, floor(rowHeight * 0.76))) * 1.4)) }
+    var badgeSize: CGFloat { min(9, max(7, floor(rowHeight * 0.42))) }
+    var badgeWidth: CGFloat { max(16, min(20, ceil(badgeSize * 1.9))) }
 }
 
 private struct WidgetCard: View {
@@ -770,7 +812,7 @@ private struct WidgetCard: View {
     private var quotaIconSize: CGFloat { large ? 17 : 12 }
     private let quotaProviderAxis: CGFloat = 11
     private let quotaIconGap: CGFloat = 3
-    private var quotaIdentityWidth: CGFloat { large ? 48 : 38 }
+    private var quotaIdentityWidth: CGFloat { large ? 42 : 34 }
     private var inset: CGFloat { wide ? 14 : 11 }
     private var updateAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.32) }
     private var usage: UsageSnapshot? { entry.snapshot?.usage }
@@ -1194,53 +1236,43 @@ private struct WidgetCard: View {
         let accounts = allRows.filter { $0.id != .antigravity }
         let antigravity = allRows.first { $0.id == .antigravity }
         let models = modelQuotaRows(antigravity?.windows ?? [])
-        let accountRowCount = accounts.reduce(0) { count, agent in
-            let other = agent.windows.count { $0.accountPeriod == nil }
-            return count + max(1, other + (other < agent.windows.count ? 1 : 0))
-        }
         return GeometryReader { geometry in
-            let metrics = QuotaGridMetrics(height: geometry.size.height, large: large, accountRows: accountRowCount,
+            let width = geometry.size.width
+            let metrics = QuotaGridMetrics(height: geometry.size.height, large: large, accountRows: accounts.count,
                                            modelRows: models.count, hasAntigravity: antigravity != nil)
-            let gap: CGFloat = large ? 13 : 10
-            let compactAccounts = antigravity == nil && accountRowCount <= 2
-            let column = max(0, (geometry.size.width - quotaIdentityWidth - 2 * gap) / 2)
-            Grid(alignment: .leading, horizontalSpacing: gap, verticalSpacing: metrics.spacing) {
-                GridRow {
-                    Color.clear.frame(width: quotaIdentityWidth, height: 1).accessibilityHidden(true)
-                    periodLabel(.fiveHours).frame(width: column)
-                    periodLabel(.weekly).frame(width: column)
-                }
-                .frame(height: metrics.headingHeight)
+            let rowGap: CGFloat = large ? 9 : 7
+            let compactAccounts = antigravity == nil && accounts.count <= 2
+            VStack(alignment: .leading, spacing: metrics.spacing) {
                 ForEach(Array(accounts.enumerated()), id: \.offset) { _, account in
-                    accountQuotaRows(account, metrics: metrics, column: column, gap: gap)
-                }
-                if let antigravity, models.isEmpty {
-                    unavailableQuotaRow(antigravity, metrics: metrics)
-                } else if let antigravity {
-                    GridRow {
-                        quotaIconCell(quotaSourceIcon(antigravity, size: min(19, max(7, metrics.dividerHeight - 1))),
-                                      height: metrics.dividerHeight)
-                        HStack(spacing: 6) {
-                            Rectangle().fill(ruleColor).frame(height: 1).accessibilityHidden(true)
-                            if models.count > metrics.modelLimit {
-                                let extra = models.count - metrics.modelLimit
-                                Text("+\(extra)").font(.system(size: 9)).foregroundStyle(secondaryColor)
-                                    .accessibilityLabel(copy("另有 \(extra) 条额度", "\(extra) more quota rows"))
-                            }
-                        }
-                        .frame(width: column * 2 + gap)
-                        .gridCellColumns(2)
+                    if account.windows.isEmpty {
+                        quotaUnavailableRow(account, metrics: metrics, width: width)
+                    } else {
+                        quotaDataRow(identity: quotaSourceIcon(account, size: metrics.iconSize),
+                                     windows: account.windows, metrics: metrics, width: width)
                     }
-                    ForEach(models.prefix(metrics.modelLimit)) { model in
-                        GridRow {
-                            modelQuotaIconCell(model.group, height: metrics.rowHeight)
-                            if let standalone = model.standalone {
-                                quotaCell(standalone, metrics: metrics)
-                                    .frame(width: column * 2 + gap).gridCellColumns(2)
-                            } else {
-                                quotaCell(model.fiveHours, metrics: metrics, period: .fiveHours).frame(width: column)
-                                quotaCell(model.weekly, metrics: metrics, period: .weekly).frame(width: column)
+                }
+                if let antigravity {
+                    if models.isEmpty {
+                        quotaUnavailableRow(antigravity, metrics: metrics, width: width)
+                    } else {
+                        HStack(spacing: 0) {
+                            quotaSourceIcon(antigravity, size: min(19, max(7, metrics.dividerHeight - 1)))
+                                .frame(width: quotaIdentityWidth, height: metrics.dividerHeight, alignment: .leading)
+                            Spacer().frame(width: rowGap)
+                            HStack(spacing: 6) {
+                                Rectangle().fill(ruleColor).frame(height: 1).accessibilityHidden(true)
+                                if models.count > metrics.modelLimit {
+                                    let extra = models.count - metrics.modelLimit
+                                    Text("+\(extra)").font(.system(size: 9)).foregroundStyle(secondaryColor)
+                                        .accessibilityLabel(copy("另有 \(extra) 条额度", "\(extra) more quota rows"))
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(width: width, height: metrics.dividerHeight)
+                        ForEach(models.prefix(metrics.modelLimit)) { model in
+                            quotaDataRow(identity: modelQuotaIconCell(model.group, height: metrics.rowHeight),
+                                         windows: model.windows, metrics: metrics, width: width)
                         }
                     }
                 }
@@ -1249,29 +1281,38 @@ private struct WidgetCard: View {
         }
     }
 
-    @ViewBuilder
-    private func accountQuotaRows(_ account: QuotaAgent, metrics: QuotaGridMetrics, column: CGFloat, gap: CGFloat) -> some View {
-        let windows = account.windows
-        let fiveHours = windows.first { $0.accountPeriod == .fiveHours }
-        let weekly = windows.first { $0.accountPeriod == .weekly }
-        if windows.isEmpty { unavailableQuotaRow(account, metrics: metrics) }
-        if fiveHours != nil || weekly != nil {
-            GridRow {
-                quotaIconCell(quotaSourceIcon(account, size: metrics.iconSize), height: metrics.rowHeight)
-                quotaCell(fiveHours, metrics: metrics, period: .fiveHours).frame(width: column)
-                quotaCell(weekly, metrics: metrics, period: .weekly).frame(width: column)
+    private func orderedQuotaWindows(_ windows: [QuotaWindow]) -> [QuotaWindow] {
+        var ordered: [QuotaWindow] = []
+        for period in [QuotaPeriod.fiveHours, .weekly, .monthly] {
+            if let window = windows.first(where: { ($0.accountPeriod ?? $0.modelPeriod) == period }) {
+                ordered.append(window)
             }
         }
-        ForEach(windows.filter { $0.accountPeriod == nil }, id: \.label) { window in
-            GridRow {
-                quotaIconCell(quotaSourceIcon(account, size: metrics.iconSize), height: metrics.rowHeight)
-                HStack(spacing: 5) {
-                    Text(window.name).font(.system(size: 9)).foregroundStyle(secondaryColor).lineLimit(1)
-                    quotaCell(window, metrics: metrics)
+        ordered.append(contentsOf: windows.filter { ($0.accountPeriod ?? $0.modelPeriod) == nil })
+        return ordered
+    }
+
+    @ViewBuilder
+    private func quotaDataRow<Identity: View>(identity: Identity, windows: [QuotaWindow], metrics: QuotaGridMetrics, width: CGFloat) -> some View {
+        let rowGap: CGFloat = large ? 9 : 7
+        let ordered = orderedQuotaWindows(windows)
+        if !ordered.isEmpty {
+            let count = ordered.count
+            let interGap: CGFloat = count >= 3 ? (large ? 6 : 5) : rowGap
+            let available = max(0, width - quotaIdentityWidth - rowGap - interGap * CGFloat(max(0, count - 1)))
+            let cellWidth = floor(available / CGFloat(max(1, count)))
+            HStack(spacing: 0) {
+                identity
+                    .frame(width: quotaIdentityWidth, height: metrics.rowHeight, alignment: .leading)
+                Spacer().frame(width: rowGap)
+                HStack(spacing: interGap) {
+                    ForEach(Array(ordered.enumerated()), id: \.offset) { _, window in
+                        quotaCell(window, metrics: metrics, period: window.accountPeriod ?? window.modelPeriod)
+                            .frame(width: cellWidth)
+                    }
                 }
-                .frame(width: column * 2 + gap)
-                .gridCellColumns(2)
             }
+            .frame(width: width, height: metrics.rowHeight, alignment: .leading)
         }
     }
 
@@ -1287,13 +1328,14 @@ private struct WidgetCard: View {
             .minimumScaleFactor(0.8)
     }
 
-    private func unavailableQuotaRow(_ agent: QuotaAgent, metrics: QuotaGridMetrics) -> some View {
-        GridRow {
-            quotaIconCell(quotaSourceIcon(agent, size: metrics.iconSize), height: metrics.rowHeight)
+    private func quotaUnavailableRow(_ agent: QuotaAgent, metrics: QuotaGridMetrics, width: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            quotaSourceIcon(agent, size: metrics.iconSize)
+                .frame(width: quotaIdentityWidth, height: metrics.rowHeight, alignment: .leading)
             unavailableQuotaValue
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .gridCellColumns(2)
         }
+        .frame(width: width, height: metrics.rowHeight, alignment: .leading)
     }
 
     private func quotaSourceIcon(_ agent: QuotaAgent, size: CGFloat? = nil) -> some View {
@@ -1415,7 +1457,15 @@ private struct WidgetCard: View {
     private func quotaCell(_ window: QuotaWindow?, metrics: QuotaGridMetrics, period: QuotaPeriod? = nil) -> some View {
         if let window {
             let expired = !window.isActive(at: entry.date)
+            let badge = period?.badge ?? window.customBadge
             HStack(spacing: 0) {
+                Text(badge)
+                    .font(.system(size: metrics.badgeSize, weight: .bold, design: .monospaced))
+                    .foregroundStyle(secondaryColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: metrics.badgeWidth)
+                    .accessibilityHidden(true)
                 cassetteTape(window, height: metrics.cassetteHeight, expired: expired)
                 Rectangle().fill(ruleColor)
                     .frame(width: 0.65, height: max(1, metrics.cassetteHeight - 6))
@@ -1423,7 +1473,7 @@ private struct WidgetCard: View {
                 remainingValue(window, expired: expired)
                     .frame(width: metrics.valueWidth)
             }
-            .font(.system(size: metrics.valueSize, weight: .semibold, design: .monospaced))
+            .font(.system(size: metrics.valueSize, weight: .semibold))
             .background(finish.cassetteWell.opacity(0.7), in: RoundedRectangle(cornerRadius: 4))
             .overlay {
                 RoundedRectangle(cornerRadius: 4)
@@ -1461,7 +1511,7 @@ private struct WidgetCard: View {
                 }
                 if expired { expiredQuotaBadge }
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 3)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .opacity(expired ? 0.62 : 1)
             .animation(updateAnimation, value: proportion)

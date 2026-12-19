@@ -68,9 +68,9 @@ const paint = Object.fromEntries(Object.entries(finishes[finish]).map(([role, he
 const palette = automatic ? Object.fromEntries(Object.keys(paint).map(role => [
   role, Color.dynamic(paint[role], new Color(finishes[systemDarkFinish][role])),
 ])) : paint
-const agentIds = ['codex', 'zcode', 'antigravity']
+const agentIds = ['codex', 'zcode', 'antigravity', 'opencode']
 const quotaAgentIds = ['codex', 'zcode']
-const agentColors = ['#06b6d4', '#4387fb', '#d946ef']
+const agentColors = ['#06b6d4', '#4387fb', '#d946ef', '#5b835b']
 const coverColors = light ? ['#dcd4c8','#d2c9bc','#d9cdc0','#cfc4b4','#d7ccbe','#cec6ba']
   : walnut ? ['#b88d60','#af805a','#c6a586','#c89454','#ae917e','#c7a78b']
   : ['#837168','#716159','#998579','#a7917f','#7f6c62','#957f70']
@@ -189,38 +189,47 @@ function identity(stack, row, height, width = railWidth, large = false) {
   if (available > 0) rail.addSpacer(available)
 }
 
+function badgeLabel(window) {
+  const label = String(window?.label ?? '')
+  const lower = label.toLowerCase()
+  if (label === '5-hour' || /(?:^|\b)(?:5h|(?:five|5) hour)(?:\b|$)/.test(lower)) return '5h'
+  if (label === 'Weekly' || /weekly/.test(lower) || /(?:^|\s)week(?:\s|$)/.test(lower)) return '周'
+  if (label === 'Monthly' || /monthly/.test(lower) || /(?:^|\s)month(?:\s|$)/.test(lower)) return '月'
+  if (label === 'Session') return '会话'
+  return label.slice(0, 4)
+}
+
+function windowPeriodRank(window) {
+  const badge = badgeLabel(window)
+  if (badge === '5h') return 0
+  if (badge === '周') return 1
+  if (badge === '月') return 2
+  return 3
+}
+
 function accountRows(agent) {
   if (!agent.windows.length) return [{ ...agent, message: '额度暂不可用' }]
-  const short = agent.windows.find(window => window.label === '5-hour')
-  const week = agent.windows.find(window => window.label === 'Weekly')
-  const other = agent.windows.filter(window => window !== short && window !== week)
-  const rows = short || week ? [{ ...agent, short, week }] : []
-  return rows.concat(other.map(window => ({ ...agent, single: window, label: window.label })))
+  const windows = [...agent.windows].sort((a, b) => windowPeriodRank(a) - windowPeriodRank(b))
+  return [{ ...agent, windows }]
 }
 
 function gravityRows(agent) {
   if (!agent.windows.length) return [{ ...agent, message: '额度暂不可用' }]
   const groups = new Map()
-  const rows = []
+  const order = []
   for (const window of agent.windows) {
     const separator = window.label.indexOf(' · ')
     const group = separator < 0 ? window.label : window.label.slice(0, separator)
-    const parts = window.label.split(' · ')
-    const bucket = separator < 0 ? '' : parts.at(-1).toLowerCase().replaceAll('-', ' ')
-    const period = parts.length === 3
-      ? /^(?:5h|(?:five|5) hour)$/.test(bucket) ? 'short' : /^(?:week|weekly)$/.test(bucket) ? 'week' : null
-      : /(?:five|5) hour/.test(bucket) ? 'short' : /weekly/.test(bucket) ? 'week' : null
-    if (!period) {
-      rows.push({ group, single: window })
-      continue
-    }
     if (!groups.has(group)) {
-      const row = { group }
-      groups.set(group, row)
-      rows.push(row)
+      groups.set(group, [])
+      order.push(group)
     }
-    groups.get(group)[period] = window
+    groups.get(group).push(window)
   }
+  const rows = order.map(group => ({
+    group,
+    windows: [...groups.get(group)].sort((a, b) => windowPeriodRank(a) - windowPeriodRank(b)),
+  }))
   return [{ ...agent, rule: true }, ...rows]
 }
 
@@ -287,11 +296,11 @@ function quotaExpired(window, now) {
 
 function compactQuotaWindow(agent, updatedAt) {
   const atCommit = agent.windows.filter(window => !quotaExpired(window, Date.parse(updatedAt)))
-  const windows = agent.id === 'antigravity' ? [...atCommit].sort((a, b) => b.percent - a.percent) : atCommit
+  const windows = agent.id === 'antigravity' || agent.id === 'opencode' ? [...atCommit].sort((a, b) => b.percent - a.percent) : atCommit
   return windows[0] ?? agent.windows[0]
 }
 
-function quotaCell(parent, width, rowHeight, valueSize, window, now, label) {
+function quotaCell(parent, width, rowHeight, valueSize, window, now, label, badge) {
   const view = slot(parent, width, rowHeight)
   view.spacing = 0
   if (!window) return
@@ -302,14 +311,14 @@ function quotaCell(parent, width, rowHeight, valueSize, window, now, label) {
   if (label) {
     const labelWidth = Math.min(78, Math.floor(width * 0.32))
     const labelSlot = slot(view, labelWidth, rowHeight)
-    text(labelSlot, label === 'Session' ? '会话' : label, Font.mediumSystemFont(Math.min(10, valueSize)), palette.secondary)
+    text(labelSlot, label === 'Session' ? '会话' : label === 'Monthly' ? '每月' : label, Font.mediumSystemFont(Math.min(10, valueSize)), palette.secondary)
     labelSlot.addSpacer()
     view.addSpacer(5)
     cassetteWidth -= labelWidth + 5
   }
-  const numberSize = Math.min(12, valueSize)
-  // Budget for three monospaced digits, the percent sign, and side padding.
-  const numberWidth = Math.max(34, Math.ceil(numberSize * 3.1 + 10))
+  const numberSize = Math.min(9, Math.max(7, Math.round(valueSize * 0.72)))
+  // Budget for up to four digits/percent with compact side padding.
+  const numberWidth = Math.max(26, Math.ceil(numberSize * 2.5 + 3))
   const height = Math.min(rowHeight - 1, Math.round(valueSize * 1.4))
   const cassette = slot(view, cassetteWidth, height)
   cassette.spacing = 0
@@ -317,18 +326,23 @@ function quotaCell(parent, width, rowHeight, valueSize, window, now, label) {
   cassette.backgroundColor = palette.cassetteWell
   cassette.borderWidth = 0.65
   cassette.borderColor = remaining === 0 ? palette.eject : palette.rule
+  const badgeSize = Math.max(7, Math.min(8, Math.round(valueSize * 0.44)))
+  const badgeWidth = badge ? 12 : 0
+  if (badge) {
+    const badgeSlot = slot(cassette, badgeWidth, height)
+    badgeSlot.setPadding(0, 1, 0, 0)
+    text(badgeSlot, badge, Font.mediumSystemFont(badgeSize), palette.secondary)
+  }
   const expiredWidth = expired ? 25 : 0
-  bar(cassette, Math.max(2, cassetteWidth - numberWidth - expiredWidth - 1), height, remaining, true)
+  bar(cassette, Math.max(2, cassetteWidth - numberWidth - expiredWidth - badgeWidth - 1), height, remaining, true)
   if (expired) {
     text(slot(cassette, expiredWidth, height), '已过期', Font.mediumSystemFont(7), palette.secondary)
   }
   slot(cassette, 1, Math.max(1, height - 6)).backgroundColor = palette.rule
   const value = slot(cassette, numberWidth, height)
-  value.setPadding(0, 2, 0, 2)
-  value.addSpacer()
-  const readout = text(value, amount, Font.semiboldMonospacedSystemFont(numberSize), expired ? palette.secondary : palette.primary)
+  value.setPadding(0, 1, 0, 1)
+  const readout = text(value, amount, Font.semiboldSystemFont(numberSize), expired ? palette.secondary : palette.primary)
   readout.minimumScaleFactor = 0.65
-  value.addSpacer()
 }
 
 function rule(parent, width) {
@@ -367,20 +381,16 @@ function quotaRows(agents, capacity) {
 }
 
 function quotaTable(widget, quota, now, width, tableBudget, large) {
-  const identityWidth = large ? 48 : 38
-  const gapWidth = large ? 13 : 10
-  const column = Math.floor((width - identityWidth - 2 * gapWidth) / 2)
-  const span = column * 2 + gapWidth
-  const headerHeight = large ? 17 : 12
-  const headerGap = large ? 4 : 3
-  const rowBudget = tableBudget - headerHeight - headerGap
+  const identityWidth = large ? 42 : 34
+  const gapWidth = large ? 9 : 7
+  const span = width - identityWidth - gapWidth
   const minPitch = large ? 16 : 10
-  const { rows, hidden } = quotaRows(expandedQuotaAgents(quota), Math.floor(rowBudget / minPitch))
+  const { rows, hidden } = quotaRows(expandedQuotaAgents(quota), Math.floor(tableBudget / minPitch))
   if (!rows.length) {
     text(widget, '额度暂不可用', Font.mediumSystemFont(10), palette.secondary)
     return
   }
-  const pitch = Math.floor(rowBudget / rows.length)
+  const pitch = Math.floor(tableBudget / rows.length)
   const sparse = rows.length <= 2 && !rows.some(row => row.rule || row.group)
   const gap = sparse && pitch >= 31 ? 5 : large && pitch >= 24 ? 4 : pitch >= 16 ? 2 : 1
   const gapsHeight = gap * (rows.length - 1)
@@ -388,11 +398,10 @@ function quotaTable(widget, quota, now, width, tableBudget, large) {
   const dividerHeight = Math.min(large ? 24 : 12, pitch - gap)
   const dataRows = rows.length - dividerCount
   const rowHeight = Math.min(large ? 38 : 28, Math.floor(
-    (rowBudget - gapsHeight - dividerCount * dividerHeight) / Math.max(1, dataRows),
+    (tableBudget - gapsHeight - dividerCount * dividerHeight) / Math.max(1, dataRows),
   ))
   const valueSize = Math.min(16, Math.max(7, Math.floor(rowHeight * 0.76)))
-  const tableHeight = headerHeight + headerGap + dataRows * rowHeight +
-    dividerCount * dividerHeight + gapsHeight
+  const tableHeight = dataRows * rowHeight + dividerCount * dividerHeight + gapsHeight
   if (sparse) widget.addSpacer(Math.max(0, Math.floor((tableBudget - tableHeight) / 2)))
 
   // Fit a fixed-height table to the card, without stretchable row gaps.
@@ -400,19 +409,6 @@ function quotaTable(widget, quota, now, width, tableBudget, large) {
   table.layoutVertically()
   table.spacing = 0
   table.size = new Size(width, tableHeight)
-  const headers = slot(table, width, headerHeight)
-  const identityHeading = slot(headers, identityWidth, headerHeight)
-  if (hidden && !dividerCount) text(identityHeading, `+${hidden}`, Font.mediumSystemFont(9), palette.secondary)
-  headers.addSpacer(gapWidth)
-  const periods = ['5 小时', '每周']
-  for (const title of periods) {
-    const heading = slot(headers, column, headerHeight)
-    heading.addSpacer()
-    text(heading, title, Font.mediumSystemFont(large ? 11 : 9), palette.secondary)
-    heading.addSpacer()
-    if (title === periods[0]) headers.addSpacer(gapWidth)
-  }
-  table.addSpacer(headerGap)
   for (const [index, row] of rows.entries()) {
     if (index > 0) table.addSpacer(gap)
     const height = row.rule ? dividerHeight : rowHeight
@@ -432,12 +428,15 @@ function quotaTable(widget, quota, now, width, tableBudget, large) {
       const message = slot(line, span, rowHeight)
       message.addSpacer()
       text(message, row.message, Font.mediumSystemFont(valueSize), palette.secondary)
-    } else if (row.single) {
-      quotaCell(line, span, rowHeight, valueSize, row.single, now, row.label)
-    } else {
-      quotaCell(line, column, rowHeight, valueSize, row.short, now)
-      line.addSpacer(gapWidth)
-      quotaCell(line, column, rowHeight, valueSize, row.week, now)
+    } else if (Array.isArray(row.windows) && row.windows.length > 0) {
+      const count = row.windows.length
+      const interGap = count >= 3 ? (large ? 6 : 5) : gapWidth
+      const available = Math.max(0, width - identityWidth - gapWidth - interGap * (count - 1))
+      const cellWidth = Math.floor(available / count)
+      for (const [cellIndex, window] of row.windows.entries()) {
+        if (cellIndex > 0) line.addSpacer(interGap)
+        quotaCell(line, cellWidth, rowHeight, valueSize, window, now, undefined, badgeLabel(window))
+      }
     }
   }
 }
@@ -451,14 +450,18 @@ function validDay(value) {
   return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === value
 }
 
-function agentRows(rows, expected = agentIds) {
+function sameAgents(rows, expected) {
   return Array.isArray(rows) && rows.length === expected.length &&
     expected.every(id => rows.filter(row => row?.id === id).length === 1)
 }
 
+function agentRows(rows, expected = agentIds) {
+  return sameAgents(rows, expected) || (expected === agentIds && sameAgents(rows, ['codex', 'zcode', 'antigravity']))
+}
+
 function validWindows(windows, agentId) {
   return Array.isArray(windows) && windows.length > 0 &&
-    windows.length <= (agentId === 'antigravity' ? 24 : 2) &&
+    windows.length <= (agentId === 'antigravity' ? 24 : agentId === 'opencode' ? 3 : 2) &&
     new Set(windows.map(window => window?.label)).size === windows.length &&
     windows.every(window => typeof window?.label === 'string' && window.label.length <= 120 &&
       Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1 &&
@@ -485,8 +488,12 @@ function isCompleteSnapshot(value) {
     }
     if (Array.isArray(quota?.entries)) return Array.isArray(quota.agents)
   }
-  const quotaIds = Array.isArray(quota?.agents) && quota.agents.length === agentIds.length ? agentIds : quotaAgentIds
-  return agentRows(quota.agents, quotaIds) && quota.agents.every(row => row.stale !== true && validWindows(row.windows, row.id))
+  const present = Array.isArray(quota?.agents) ? quota.agents.map(row => row?.id) : []
+  const quotaIds = present.includes('codex') && present.includes('zcode') &&
+    new Set(present).size === present.length && present.every(id => agentIds.includes(id))
+    ? agentIds.filter(id => present.includes(id)) : null
+  return quotaIds !== null && agentRows(quota.agents, quotaIds) &&
+    quota.agents.every(row => row.stale !== true && validWindows(row.windows, row.id))
 }
 
 function endpoint(route, query = '') {
@@ -494,12 +501,12 @@ function endpoint(route, query = '') {
 }
 
 function snapshotQueryString() {
-  const parts = []
+  const parts = ['v=2']
   const dev = typeof requestedDevice === 'string' && requestedDevice ? requestedDevice : null
   const acct = typeof requestedAccount === 'string' && requestedAccount ? requestedAccount : null
   if (dev) parts.push('device=' + encodeURIComponent(dev))
   if (acct) parts.push('account=' + encodeURIComponent(acct))
-  return parts.length ? '?' + parts.join('&') : ''
+  return '?' + parts.join('&')
 }
 
 function resolveFilterBadge(snapshot) {
@@ -519,7 +526,7 @@ function resolveFilterBadge(snapshot) {
 
 function privateRequest(url) {
   const request = new Request(url)
-  request.headers = { Authorization: `Bearer ${settings.accessKey}` }
+  request.headers = { Authorization: `Bearer ${settings.accessKey}`, 'X-CodeBurn-Widget-Version': '2' }
   request.timeoutInterval = 7
   request.onRedirect = () => null
   return request
@@ -780,6 +787,7 @@ function smallQuota(widget, quota, now, width) {
     const bucket = window.label.toLowerCase()
     if (bucket.includes('week')) text(row, '每周', Font.mediumSystemFont(8), palette.secondary)
     else if (/(?:five|5)[ -]hour/.test(bucket)) text(row, '5 小时', Font.mediumSystemFont(8), palette.secondary)
+    else if (bucket.includes('month')) text(row, '每月', Font.mediumSystemFont(8), palette.secondary)
     row.addSpacer(4)
     if (expired) {
       text(row, '已过期', Font.mediumSystemFont(8), palette.secondary)

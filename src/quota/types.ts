@@ -5,12 +5,14 @@ export type QuotaWindow = {
 }
 
 export type QuotaProvider = {
-  provider: 'claude' | 'codex' | 'gemini' | 'copilot' | 'antigravity' | 'kimi' | 'cursor' | 'zai' | 'zcode' | 'grok' | 'grokbot' | 'clinepass' | 'devin' | 'commandcode'
+  provider: 'claude' | 'codex' | 'gemini' | 'copilot' | 'antigravity' | 'kimi' | 'cursor' | 'zai' | 'zcode' | 'grok' | 'grokbot' | 'clinepass' | 'devin' | 'commandcode' | 'opencode'
   connection: 'connected' | 'disconnected' | 'accessDenied' | 'loading' | 'stale' | 'transientFailure' | 'terminalFailure'
   primary: QuotaWindow | null
   details: QuotaWindow[]
   planLabel: string | null
   footerLines: string[]
+  /** Stable account identity when the provider response carries one. */
+  accountId?: string
   /** Set when the provider is in a 429 backoff window (rate limited by the
    *  upstream quota endpoint), so the UI can say so honestly instead of the
    *  generic "waiting" copy. */

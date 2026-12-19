@@ -96,7 +96,7 @@ test('absent until full success; same timestamp, real zero, v2 shape', async t =
   const snap = await f.snapshot()
   assertComplete(snap)
   assert.equal(snap.updatedAt, base.toISOString())
-  assert.deepEqual(snap.usage.agents.map(row => row.tokens), [0, 0, 0])
+  assert.deepEqual(snap.usage.agents.map(row => row.tokens), [0, 0, 0, 0])
   assert.deepEqual(snap.quota.agents.map(row => row.windows[0].percent), [0, 0])
 
   const observed = await fixture(t)
@@ -217,8 +217,8 @@ test('an official optional quota is committed in the same generation, including 
   const snapshot = await f.snapshot()
   assertComplete(snapshot, WIDGET_AGENTS)
   assert.deepEqual(calls, [['--help'], ['usage', '--json']])
-  assert.deepEqual(snapshot.usage.agents.map(row => row.tokens), [500, 501, 502])
-  assert.deepEqual(snapshot.quota.agents.map(row => row.windows.map(window => window.percent)), [[0], [0], [1, 0.5, 0.25, 0]])
+  assert.deepEqual(snapshot.usage.agents.map(row => row.tokens), [500, 501, 502, 503])
+  assert.deepEqual(snapshot.quota.agents.map(row => row.windows.map(window => window.percent)), [[0], [0], [1, 0.5, 0.25, 0], []])
   assert.equal(snapshot.quota.agents[2].windows[0].resetsAt, '2026-11-24T12:00:00.000Z')
   assert.equal(snapshot.quota.agents[2].windows.find(row => row.percent === 0).resetsAt, null)
 })
@@ -242,7 +242,7 @@ test('an unavailable, timed out, or malformed optional quota never prevents a fr
     const stop = f.start(async () => usage(index), widgetReader(poll), { now: () => now })
     await until(async () => (await f.bytes()) && (await f.snapshot()).updatedAt === now.toISOString())
     assertComplete(await f.snapshot(), index === 0 ? WIDGET_AGENTS : WIDGET_QUOTA_AGENTS)
-    assert.deepEqual((await f.snapshot()).usage.agents.map(row => row.tokens), [index, index, index])
+    assert.deepEqual((await f.snapshot()).usage.agents.map(row => row.tokens), [index, index, index, index])
     stop()
   }
 })
@@ -271,7 +271,7 @@ test('old bytes unchanged for timeout; retry succeeds; late work cannot replace 
   const recovered = await f.bytes()
   const snap = await f.snapshot()
   assertComplete(snap)
-  assert.deepEqual(snap.usage.agents.map(row => row.tokens), [900, 900, 900])
+  assert.deepEqual(snap.usage.agents.map(row => row.tokens), [900, 900, 900, 900])
   late.resolve(quota)
   await sleep(25)
   assert.equal(await f.bytes(), recovered)
@@ -282,7 +282,7 @@ test('degraded quota, a malformed or stale usage report and an explicit failure 
   await until(f.bytes)
   const baseline = await f.bytes()
   seed()
-  const later = { now: () => new Date(base.getTime() + 10_000) }
+  const later = { now: () => new Date(base.getTime() + 10_000), usageRetryDelaysMs: [] }
   const attempts = [
     [zeroUsage, async () => [quota[0], { ...quota[1], connection: 'stale' }]],
     [zeroUsage, async () => quota.slice(1)],

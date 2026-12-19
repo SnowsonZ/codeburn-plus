@@ -23,6 +23,7 @@ import { fetchGeminiQuota } from './gemini.js'
 import { fetchGrokQuota } from './grok.js'
 import { fetchGrokbotQuota, grokbotInstalled } from './grokbot.js'
 import { fetchKimiQuota } from './kimi.js'
+import { fetchOpenCodeQuota } from './opencode.js'
 import { KEYCHAIN_TIMEOUT_MS } from './security.js'
 import type { ProviderName, QuotaProvider } from './types.js'
 import type { DateRange } from '../types.js'
@@ -36,6 +37,8 @@ export type QuotaCommandProvider = {
   name: string
   available: boolean
   plan?: string
+  /** Stable account identity when the provider response carries one. */
+  accountId?: string
   windows: QuotaCommandWindow[]
   error?: string
   /** Provider facts that are not a window, such as Codex's limit-reset credits.
@@ -87,6 +90,7 @@ const READERS: { id: ProviderName; name: string; read: ProviderReader }[] = [
   { id: 'cursor', name: 'Cursor', read: async signal => (await fetchCursorQuota({ signal, allowKeychain: true })).quota },
   { id: 'zai', name: 'Z.ai', read: async signal => (await fetchZaiQuota({ signal })).quota },
   { id: 'zcode', name: 'ZCode', read: async signal => (await fetchZcodeQuota({ signal })).quota },
+  { id: 'opencode', name: 'OpenCode', read: async signal => (await fetchOpenCodeQuota({ signal })).quota },
   { id: 'grok', name: 'Grok', read: async signal => (await fetchGrokQuota({ signal })).quota },
   { id: 'grokbot', name: 'Grok Bot', read: async signal => (await fetchGrokbotQuota({ signal })).quota },
   { id: 'clinepass', name: 'ClinePass', read: async signal => (await fetchClinePassQuota({ signal })).quota },
@@ -148,6 +152,7 @@ export function toCommandProvider(id: ProviderName, name: string, quota: QuotaPr
     name,
     available: quota.connection === 'connected',
     ...(quota.planLabel ? { plan: quota.planLabel } : {}),
+    ...(quota.accountId ? { accountId: quota.accountId } : {}),
     windows: toWindows(quota),
     ...(error ? { error } : {}),
     ...(notes.length ? { notes } : {}),

@@ -23,7 +23,7 @@ describe('widget Antigravity sample', () => {
       poll: { codex: async () => ({ quota: { ...row('codex'), accountId: 'codex-account' } }), zcode: async () => ({ quota: row('zcode') }) } })
     const first = await reader(new AbortController().signal)
     expect(WIDGET_KEYCHAIN_PENDING in first[1]!).toBe(true)
-    const reports = Array.from({ length: 3 }, () => ({ history: { daily: [{ date: '2026-11-20', inputTokens: 10, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }] } }))
+    const reports = Array.from({ length: 4 }, () => ({ history: { daily: [{ date: '2026-11-20', inputTokens: 10, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }] } }))
     const snapshot = buildWidgetSnapshotV2({ reports, quotaRows: first, now: new Date('2026-11-20T12:00:00') })!
     expect(snapshot.usage.records.find(record => record.agent === 'zcode')).toMatchObject({ accountId: 'unattributed', tokens: 11 })
     expect(snapshot.quota.entries.some(entry => entry.agent === 'zcode')).toBe(false)
@@ -62,7 +62,7 @@ describe('widget Antigravity sample', () => {
     const rows = await reader(new AbortController().signal)
     expect(pollAntigravity).not.toHaveBeenCalled()
     expect(rows[2]).toMatchObject({ provider: 'antigravity', source: 'antigravity-cli', connection: 'connected', details: [window], updatedAt: new Date(now - 30_000).toISOString() })
-    const snapshot = buildWidgetSnapshotV2({ reports: Array.from({ length: 3 }, () => ({ history: { daily: [] } })), quotaRows: rows, now: new Date(now) })
+    const snapshot = buildWidgetSnapshotV2({ reports: Array.from({ length: 4 }, () => ({ history: { daily: [] } })), quotaRows: rows, now: new Date(now) })
     expect(snapshot?.quota.entries.find(entry => entry.agent === 'antigravity')).toMatchObject({ windows: [window], updatedAt: new Date(now - 30_000).toISOString() })
   })
 
@@ -103,5 +103,41 @@ describe('widget Antigravity sample', () => {
     expect((await hubRead).connection).toBe('connected')
     expect((await widgetRead)[2]).toMatchObject({ provider: 'antigravity', connection: 'connected' })
     expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  it('includes connected OpenCode Go quota and keeps a disconnected opencode row unavailable', async () => {
+    const now = Date.parse('2026-11-20T12:00:00Z')
+    const opencodeWindow = [
+      { label: '5-hour', percent: 0.1, resetsAt: null },
+      { label: 'Weekly', percent: 0.49, resetsAt: null },
+      { label: 'Monthly', percent: 0.24, resetsAt: null },
+    ]
+    const pollOpenCode = vi.fn(async () => ({ quota: {
+      provider: 'opencode' as const, connection: 'connected' as const, primary: opencodeWindow[1]!,
+      details: opencodeWindow, planLabel: 'Go', footerLines: [], accountId: 'opencode-aaaaaaaaaaaa',
+    } }))
+    const reader = createWidgetQuotaReader({
+      now: () => now, readBackoff: async () => null,
+      poll: { codex: async () => ({ quota: row('codex') }), zcode: async () => ({ quota: row('zcode') }) },
+      pollOpenCode,
+    })
+    const rows = await reader(new AbortController().signal)
+    expect(rows.map(item => item.provider)).toEqual(['codex', 'zcode', 'opencode'])
+    const reports = Array.from({ length: 4 }, () => ({ history: { daily: [] } }))
+    const snapshot = buildWidgetSnapshotV2({ reports, quotaRows: rows, now: new Date(now) })!
+    expect(snapshot.quota.agents.map(agent => agent.id)).toEqual(['codex', 'zcode', 'opencode'])
+    const ordered = [opencodeWindow[1], opencodeWindow[0], opencodeWindow[2]]
+    expect(snapshot.quota.agents[2]?.windows).toEqual(ordered)
+    expect(snapshot.quota.entries.find(entry => entry.agent === 'opencode')?.windows).toEqual(ordered)
+
+    const disconnected = createWidgetQuotaReader({
+      now: () => now, readBackoff: async () => null,
+      poll: { codex: async () => ({ quota: row('codex') }), zcode: async () => ({ quota: row('zcode') }) },
+      pollOpenCode: async () => ({ quota: { provider: 'opencode', connection: 'disconnected', primary: null, details: [], planLabel: null, footerLines: [] } }),
+    })
+    const offlineRows = await disconnected(new AbortController().signal)
+    const offline = buildWidgetSnapshotV2({ reports, quotaRows: offlineRows, now: new Date(now) })!
+    expect(offline.quota.agents.find(agent => agent.id === 'opencode')).toEqual({ id: 'opencode', windows: [] })
+    expect(offline.quota.entries.some(entry => entry.agent === 'opencode')).toBe(false)
   })
 })

@@ -15,7 +15,7 @@ test('private endpoint projects only quota fields and fails closed without a usa
   try {
     await once(server, 'listening')
     const url = `http://127.0.0.1:${server.address().port}/codeburn-quota`
-    const headers = { Authorization: `Bearer ${key}` }
+    const headers = { Authorization: `Bearer ${key}`, 'X-CodeBurn-Widget-Version': '2' }
     assert.equal((await fetch(url)).status, 401)
     assert.equal((await fetch(url, { headers: { Authorization: 'Bearer ' + '0'.repeat(64) } })).status, 401)
     assert.equal((await fetch(url, { method: 'POST', headers })).status, 405)
@@ -33,7 +33,7 @@ test('private endpoint projects only quota fields and fails closed without a usa
     assert.equal(Buffer.from(await art.arrayBuffer()).subarray(1, 4).toString(), 'PNG')
 
     const updatedAt = '2026-11-20T01:00:00.000Z'
-    const agents = ['codex', 'zcode', 'antigravity']
+    const agents = ['codex', 'zcode', 'antigravity', 'opencode']
     const quotaAgents = ['codex', 'zcode']
     const generation = {
       version: 1, updatedAt, usage: {
@@ -66,12 +66,15 @@ test('private endpoint projects only quota fields and fails closed without a usa
         { label: 'Claude and GPT models · Weekly', percent: 1, resetsAt: null },
       ],
     }
-    await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, agy] } })
+    const opencode = { id: 'opencode', windows: [{ label: '5-hour', percent: 0, resetsAt: null }, { label: 'Weekly', percent: 0.49, resetsAt: null }, { label: 'Monthly', percent: 0.24, resetsAt: null }] }
+    await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, agy, opencode] } })
     const expanded = await fetch(snapshotUrl, { headers })
     assert.equal(expanded.status, 200)
-    assert.deepEqual((await expanded.json()).quota.agents.at(-1), { ...agy, stale: false })
+    const expandedBody = await expanded.json()
+    assert.deepEqual(expandedBody.quota.agents.find(agent => agent.id === 'antigravity'), { ...agy, stale: false })
+    assert.deepEqual(expandedBody.quota.agents.find(agent => agent.id === 'opencode'), { ...opencode, stale: false })
     for (const bad of [{ ...agy, id: 'codex' }, { ...agy, windows: [] }, { ...agy, stale: true }]) {
-      await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, bad] } })
+      await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, bad, opencode] } })
       assert.equal((await fetch(snapshotUrl, { headers })).status, 503)
     }
     await save(generation)
@@ -118,6 +121,7 @@ test('private endpoint projects only quota fields and fails closed without a usa
           { id: 'codex', tokens: 1500, input: 1200, cached: 600 },
           { id: 'zcode', tokens: 0, input: 0, cached: 0 },
           { id: 'antigravity', tokens: 0, input: 0, cached: 0 },
+          { id: 'opencode', tokens: 0, input: 0, cached: 0 },
         ],
         days: Array.from({ length: 7 }, (_, i) => ({ day: `2026-11-${14 + i}`, tokens: i === 6 ? 1500 : 0 })),
         records: [
@@ -149,6 +153,66 @@ test('private endpoint projects only quota fields and fails closed without a usa
     const shared = await sharedRes.json()
     assert.deepEqual(shared.quota.entries[0].deviceIds, ['dev-a', 'dev-b'])
     assert.equal(shared.quota.agents.find(a => a.id === 'codex').windows[0].percent, 0.3)
+  } finally {
+    if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('serves legacy three-agent snapshots unchanged while the Mac app is updated', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codeburn-quota-legacy-'))
+  const file = join(dir, 'snapshot.json')
+  const key = randomBytes(32).toString('hex')
+  const server = quotaServer(key, file).listen(0, '127.0.0.1')
+  try {
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${server.address().port}/codeburn-snapshot`
+    const headers = { Authorization: `Bearer ${key}` }
+    const updatedAt = '2026-11-20T01:00:00.000Z'
+    const legacy = {
+      version: 2, updatedAt,
+      devices: [{ id: 'dev-a', name: 'Mac', online: true, lastSyncAt: updatedAt }],
+      accounts: [{ id: 'codex-a', provider: 'codex', label: 'Codex' }],
+      usage: {
+        updatedAt, day: '2026-11-20',
+        agents: [
+          { id: 'codex', tokens: 500, input: 400, cached: 350 },
+          { id: 'zcode', tokens: 0, input: 0, cached: 0 },
+          { id: 'antigravity', tokens: 0, input: 0, cached: 0 },
+          { id: 'opencode', tokens: 900, input: 800, cached: 700 },
+        ],
+        days: Array.from({ length: 7 }, (_, i) => ({ day: `2026-11-${14 + i}`, tokens: i === 6 ? 1400 : 0 })),
+        records: [
+          { day: '2026-11-20', deviceId: 'dev-a', accountId: 'codex-a', agent: 'codex', tokens: 500, input: 400, cached: 350 },
+          { day: '2026-11-20', deviceId: 'dev-a', accountId: 'opencode-a', agent: 'opencode', tokens: 900, input: 800, cached: 700 },
+        ],
+      },
+      quota: {
+        updatedAt,
+        agents: [
+          { id: 'codex', windows: [{ label: 'Weekly', percent: 0.3, resetsAt: null }] },
+          { id: 'zcode', windows: [{ label: 'Weekly', percent: 0.1, resetsAt: null }] },
+          { id: 'opencode', windows: [{ label: 'Weekly', percent: 0.5, resetsAt: null }, { label: '5-hour', percent: 0, resetsAt: null }, { label: 'Monthly', percent: 0.25, resetsAt: null }] },
+        ],
+        entries: [
+          { agent: 'codex', accountId: 'codex-a', accountLabel: 'Codex', deviceId: 'dev-a', updatedAt, windows: [{ label: 'Weekly', percent: 0.3, resetsAt: null }] },
+          { agent: 'opencode', accountId: 'opencode-a', accountLabel: 'Go', deviceId: 'dev-a', updatedAt, windows: [{ label: 'Weekly', percent: 0.5, resetsAt: null }, { label: '5-hour', percent: 0, resetsAt: null }, { label: 'Monthly', percent: 0.25, resetsAt: null }] },
+        ],
+      },
+    }
+    await writeFile(file, JSON.stringify(legacy), { mode: 0o600 })
+    const response = await fetch(url, { headers })
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.deepEqual(body.usage.agents.map(agent => agent.id), ['codex', 'zcode', 'antigravity'])
+    assert.deepEqual(body.quota.agents.map(agent => agent.id), ['codex', 'zcode'])
+    assert.equal(body.usage.days.at(-1).tokens, 500)
+    assert(body.quota.entries.every(entry => entry.agent !== 'opencode'))
+    const current = await fetch(url + '?v=2', { headers })
+    assert.equal(current.status, 200)
+    const modern = await current.json()
+    assert.deepEqual(modern.usage.agents.map(agent => agent.id), ['codex', 'zcode', 'antigravity', 'opencode'])
+    assert(modern.quota.entries.some(entry => entry.agent === 'opencode'))
   } finally {
     if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
     await rm(dir, { recursive: true, force: true })

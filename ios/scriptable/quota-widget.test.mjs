@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { test } from 'node:test'
 
@@ -112,28 +113,61 @@ test('the medium cassette fits both 100% and the expired indicator inside the ou
     const readout = cassette.children.at(-1)
     const percentage = readout.children[0]
     assert.equal(percentage.value, '100%')
-    assert.equal(percentage.font, 12)
-    assert(readout.width >= 4 * percentage.font * 0.7 + 8)
+    assert.equal(percentage.font, 9)
+    assert(readout.width >= 4 * percentage.font * 0.58 + 4)
     assert.equal(percentage.minimumScaleFactor, 0.65)
     if (expectedLabel) assert.equal(cassette.children[1].children[0].value, expectedLabel)
   }
 })
 
 test('Antigravity groups recognize the same full period suffixes as Mac', () => {
-  const source = script.slice(script.indexOf('function gravityRows('), script.indexOf('function bar('))
-  const gravityRows = runInNewContext(source + '; gravityRows')
+  const source = script.slice(script.indexOf('function badgeLabel('), script.indexOf('function bar('))
+  const { gravityRows } = runInNewContext(source + '; ({ gravityRows })')
   const week = { label: 'Gemini · Plan window · weekly', percent: 0.8 }
   const short = { label: 'Gemini · Plan window · 5h', percent: 0.3 }
   const standalone = { label: 'Claude · Custom period', percent: 0.2 }
-  const rows = gravityRows({ id: 'antigravity', windows: [week, standalone, short] })
+  const month = { label: 'Gemini · Plan window · monthly', percent: 0.4 }
+  const rows = gravityRows({ id: 'antigravity', windows: [week, standalone, short, month] })
   assert.equal(rows.length, 3)
   assert.equal(rows[0].rule, true)
   assert.equal(rows[1].group, 'Gemini')
-  assert.equal(rows[1].week, week)
-  assert.equal(rows[1].short, short)
+  assert.equal(JSON.stringify(rows[1].windows), JSON.stringify([short, week, month]))
   assert.equal(rows[2].group, 'Claude')
-  assert.equal(rows[2].single, standalone)
-  assert.equal(rows[2].label, undefined)
+  assert.equal(JSON.stringify(rows[2].windows), JSON.stringify([standalone]))
+})
+
+test('account rows keep every window in one sorted row with self-describing badges', () => {
+  const source = script.slice(script.indexOf('function badgeLabel('), script.indexOf('function gravityRows('))
+  const { accountRows, badgeLabel } = runInNewContext(source + '; ({ accountRows, badgeLabel })')
+  const short = { label: '5-hour', percent: 0.02 }
+  const week = { label: 'Weekly', percent: 0.5 }
+  const month = { label: 'Monthly', percent: 0.25 }
+  const custom = { label: 'Custom', percent: 0.1 }
+  const opencode = accountRows({ id: 'opencode', windows: [week, month, short, custom] })
+  assert.equal(opencode.length, 1)
+  assert.equal(opencode[0].id, 'opencode')
+  assert.equal(JSON.stringify(opencode[0].windows), JSON.stringify([short, week, month, custom]))
+  assert.equal(badgeLabel(short), '5h')
+  assert.equal(badgeLabel(week), '周')
+  assert.equal(badgeLabel(month), '月')
+  const unavailable = accountRows({ id: 'none', windows: [] })
+  assert.equal(unavailable.length, 1)
+  assert.equal(unavailable[0].message, '额度暂不可用')
+})
+
+test('quota cards use adaptive self-labeled rows instead of fixed 5h/week columns', () => {
+  assert(!script.includes("const periods = ['5 小时', '每周'"))
+  assert(script.includes('const interGap = count >= 3 ? (large ? 6 : 5) : gapWidth'))
+  assert(script.includes('quotaCell(line, cellWidth, rowHeight, valueSize, window, now, undefined, badgeLabel(window))'))
+  assert(script.includes('badgeWidth'))
+  const swift = readFileSync(new URL('../../mac/Widgets/CodeBurnWidgets.swift', import.meta.url), 'utf8')
+  assert(swift.includes('headingHeight = 0'))
+  assert(swift.includes('private func quotaDataRow'))
+  assert(swift.includes('private func orderedQuotaWindows'))
+  assert(swift.includes('case .monthly: copy("月", "M")'))
+  assert(!swift.includes('periodLabel(.fiveHours).frame(width: column)'))
+  assert(swift.includes('Text(badge)'))
+  assert(swift.includes('metrics.badgeWidth'))
 })
 
 test('Antigravity model guides share the provider icon center and use two fixed slots', () => {
@@ -219,7 +253,7 @@ test('system dark uses walnut in both the widget and its in-app preview', () => 
   assert.equal(colors('', false, false).finish, 'light')
   assert.equal(colors('dark', false, true).finish, 'dark')
 })
-const agentIds = ['codex', 'zcode', 'antigravity']
+const agentIds = ['codex', 'zcode', 'antigravity', 'opencode']
 const quotaAgentIds = ['codex', 'zcode']
 const oldStamp = '2026-11-20T15:00:00.000Z'
 const newStamp = '2026-11-20T16:00:00.000Z'
@@ -247,11 +281,17 @@ test('accepts a complete official AGY quota or a fresh snapshot with only the re
     { label: 'Gemini · Weekly · weekly', percent: 0.25, resetsAt: newerStamp },
     { label: 'Claude and GPT · Weekly · weekly', percent: 1, resetsAt: null },
   ] }
+  const opencode = { id: 'opencode', windows: [
+    { label: '5-hour', percent: 0, resetsAt: null },
+    { label: 'Weekly', percent: 0.49, resetsAt: null },
+    { label: 'Monthly', percent: 0.24, resetsAt: null },
+  ] }
   const withAgy = structuredClone(without)
-  withAgy.quota.agents.push(agy)
+  withAgy.quota.agents.push(agy, opencode)
   assert(accepts(withAgy))
   assert(accepts(without))
-  assert(!accepts({ ...withAgy, quota: { ...withAgy.quota, agents: [without.quota.agents[0], agy, agy] } }))
+  assert(!accepts({ ...withAgy, quota: { ...withAgy.quota, agents: [without.quota.agents[0], agy, agy, opencode] } }))
+  assert(!accepts({ ...withAgy, quota: { ...withAgy.quota, agents: [without.quota.agents[0], without.quota.agents[1], opencode, { ...opencode, windows: [...opencode.windows, { label: 'Extra', percent: 0, resetsAt: null }] }] } }))
 })
 
 
@@ -299,7 +339,7 @@ test('coherent shared widgets reject legacy and partial generations and retain l
   assert.equal(trend.data.day, old.usage.day)
   assert.equal(trend.updatedAt, oldStamp)
   assert.equal(new Set(c.urls).size, 1)
-  assert.equal(c.urls[0], 'https://host.ts.net/codeburn-snapshot')
+  assert.equal(c.urls[0], 'https://host.ts.net/codeburn-snapshot?v=2')
 })
 
 test('older concurrent responses or same-stamp conflicts do not replace a newer complete snapshot', async () => {
@@ -350,7 +390,7 @@ test('Scriptable keeps the snapshot-selected bucket, numerical value and bar aft
     slot: () => stack, horizontal: () => stack, identity() {}, bar: (_s, _w, _h, value) => barValues.push(value),
     text: (_s, value) => { output.push(value); return {} },
     palette: { secondary: 'secondary', primary: 'primary' },
-    Font: { mediumSystemFont() {}, semiboldMonospacedSystemFont() {} },
+    Font: { mediumSystemFont() {}, semiboldMonospacedSystemFont() {}, semiboldSystemFont() {} },
   })
   render.smallQuota(stack, quota, before, 120)
   assert.deepEqual(output, ['5 小时', '0%', '额度暂不可用'])
@@ -429,7 +469,7 @@ test('v2 snapshots pass validation and loadData appends device/account query par
   })
   assert.equal(api.isCompleteSnapshot(v2), true)
   const result = await api.loadData('today')
-  assert.equal(urls[0], 'https://hub.example.test/codeburn-snapshot?device=dev-mbp&account=acc-work')
+  assert.equal(urls[0], 'https://hub.example.test/codeburn-snapshot?v=2&device=dev-mbp&account=acc-work')
   assert.equal(result.filterBadge, 'MacBook Pro · Work')
   assert.equal(result.data.agents[0].tokens, 1000)
 })

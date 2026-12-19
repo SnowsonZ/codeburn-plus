@@ -27,6 +27,39 @@ describe('quota fraction overage', () => {
   })
 })
 
+describe('OpenCode widget coverage', () => {
+  it('counts OpenCode usage and publishes all three Go quota windows', () => {
+    const now = new Date('2026-12-19T12:00:00.000Z')
+    const session = {
+      sessionId: 'oc-1', firstTimestamp: '2026-12-19T10:00:00.000Z', lastTimestamp: '2026-12-19T10:00:00.000Z',
+      device: { id: 'dev-mbp', name: 'MBP' }, account: { id: 'opencode-aaaaaaaaaaaa', provider: 'opencode', label: 'OpenCode Go' },
+      turns: [{ timestamp: '2026-12-19T10:00:00.000Z', assistantCalls: [
+        { provider: 'opencode', timestamp: '2026-12-19T10:00:00.000Z', usage: { inputTokens: 100, outputTokens: 20, cacheReadInputTokens: 40 } },
+      ] }],
+    } as never
+    const windows = [
+      { label: '5-hour', percent: 0, resetsAt: '2026-12-19T14:40:03.000Z' },
+      { label: 'Weekly', percent: 0.49, resetsAt: '2026-12-21T00:00:00.000Z' },
+      { label: 'Monthly', percent: 0.24, resetsAt: '2027-01-16T17:56:29.000Z' },
+    ]
+    const snapshot = buildWidgetSnapshotV2({
+      sessions: [session],
+      devices: [],
+      quotaSnapshots: [snap({
+        provider: 'opencode', accountId: 'opencode-aaaaaaaaaaaa', accountLabel: 'OpenCode Go',
+        planLabel: 'Go', primary: windows[1], details: windows, updatedAt: now.toISOString(),
+      })],
+      now,
+    })
+    expect(snapshot.usage.agents.find(agent => agent.id === 'opencode')).toMatchObject({ tokens: 160, input: 140, cached: 40 })
+    const ordered = [windows[1], windows[0], windows[2]]
+    expect(snapshot.quota.entries.find(entry => entry.agent === 'opencode')).toMatchObject({
+      accountId: 'opencode-aaaaaaaaaaaa', windows: ordered,
+    })
+    expect(snapshot.quota.agents.find(agent => agent.id === 'opencode')?.windows).toEqual(ordered)
+  })
+})
+
 describe('dedupeQuotaSnapshots', () => {
   it('deduplicates same (provider, accountId) across devices, picks newest connected, and preserves all deviceIds', () => {
     const out = dedupeQuotaSnapshots([

@@ -20,27 +20,30 @@ describe('desktop widget usage snapshot', () => {
       report(usage('2026-11-20')),
       report(usage('2026-11-15', 25, 75), usage('2026-11-20', 500, 100)),
       report(),
+      report(usage('2026-11-20', 30, 90)),
     ], now)
     expect(snapshot?.agents).toEqual([
       { id: 'codex', tokens: 520, input: 500, cached: 300 },
       { id: 'zcode', tokens: 720, input: 700, cached: 100 },
       { id: 'antigravity', tokens: 0, input: 0, cached: 0 },
+      { id: 'opencode', tokens: 240, input: 220, cached: 90 },
     ])
     expect(snapshot?.days).toHaveLength(7)
     expect(snapshot?.days[0]).toEqual({ day: '2026-11-14', tokens: 0 })
     expect(snapshot?.days[1]).toEqual({ day: '2026-11-15', tokens: 220 })
-    expect(snapshot?.days[6]).toEqual({ day: '2026-11-20', tokens: 1240 })
+    expect(snapshot?.days[6]).toEqual({ day: '2026-11-20', tokens: 1480 })
   })
 
   it('rejects a partial or stale CodeBurn scan', () => {
-    expect(makeWidgetUsage([report(), { ...report(), hydration: { complete: false } }, report()], now)).toBeNull()
-    expect(makeWidgetUsage([report(), report(), { ...report(), stale: true }], now)).toBeNull()
+    expect(makeWidgetUsage([report(), { ...report(), hydration: { complete: false } }, report(), report()], now)).toBeNull()
+    expect(makeWidgetUsage([report(), report(), { ...report(), stale: true }, report()], now)).toBeNull()
   })
 
   it('preserves missing counts as unknown even if other agents reported usage', () => {
     const snapshot = makeWidgetUsage([
       report(usage('2026-11-20')),
       report({ date: '2026-11-20', calls: 3, inputTokens: 500 }),
+      report(),
       report(),
     ], now)
     expect(snapshot?.agents[1]).toEqual({ id: 'zcode', tokens: null, input: null, cached: null })
@@ -64,6 +67,21 @@ describe('desktop widget quota snapshot', () => {
     expect(makeWidgetQuota([row], now).agents.map(agent => agent.id)).toEqual(WIDGET_QUOTA_AGENTS)
     expect(makeWidgetQuota([{ ...row, source: 'antigravity-cli' }], now).agents[2])
       .toEqual({ id: 'antigravity', windows })
+  })
+
+  it('emits OpenCode Go 5-hour, weekly and monthly windows with the optional agent row', () => {
+    const windows = [
+      { label: '5-hour', percent: 0.1, resetsAt: null },
+      { label: 'Weekly', percent: 0.49, resetsAt: '2026-11-23T00:00:00Z' },
+      { label: 'Monthly', percent: 0.24, resetsAt: '2026-12-01T00:00:00Z' },
+    ]
+    const row: QuotaProvider = {
+      provider: 'opencode', connection: 'connected', primary: windows[1]!,
+      details: windows, planLabel: 'Go', footerLines: [], accountId: 'opencode-aaaaaaaaaaaa',
+    }
+    const quota = makeWidgetQuota([row], now)
+    expect(quota.agents.map(agent => agent.id)).toEqual(['codex', 'zcode', 'opencode'])
+    expect(quota.agents[2]).toEqual({ id: 'opencode', windows: [windows[1], windows[0], windows[2]] })
   })
 
   it('keeps the last known Codex quota across temporary failures and clears it on disconnect', () => {

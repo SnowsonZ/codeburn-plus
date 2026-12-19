@@ -10,6 +10,7 @@ import { fetchCopilotQuota } from './copilot'
 import { fetchGeminiQuota } from './gemini'
 import { fetchGrokbotQuota, grokbotInstalled } from './grokbot'
 import { fetchKimiQuota } from './kimi'
+import { fetchOpenCodeQuota } from './opencode'
 import { atomicWriteSecureFile, forgetKeychainRefusals, readSecureFile, sanitizeError } from './security'
 import type { ProviderName, QuotaProvider } from './types'
 import { fetchZcodeQuota } from './zcode'
@@ -27,6 +28,7 @@ type QuotaDeps = {
   copilot: (options: FetcherOptions) => Promise<FetchResult>
   antigravity: (options: FetcherOptions) => Promise<FetchResult>
   kimi: (options: FetcherOptions) => Promise<FetchResult>
+  opencode: (options: FetcherOptions) => Promise<FetchResult>
   zcode: (options: FetcherOptions) => Promise<FetchResult>
   grokbot: (options: FetcherOptions) => Promise<FetchResult>
   grokbotInstalled: () => boolean
@@ -37,7 +39,7 @@ type QuotaDeps = {
   refreshMs: number
 }
 
-const PROVIDERS: ProviderName[] = ['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot']
+const PROVIDERS: ProviderName[] = ['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'opencode', 'grokbot']
 
 const defaultDeps: QuotaDeps = {
   claude: options => fetchClaudeQuota({ ...options, configDir: claudeConfigDir() }),
@@ -46,6 +48,7 @@ const defaultDeps: QuotaDeps = {
   copilot: fetchCopilotQuota,
   antigravity: async ({ signal }) => ({ quota: await fetchAntigravityCliQuota(signal, true) }),
   kimi: fetchKimiQuota,
+  opencode: options => fetchOpenCodeQuota({ signal: options.signal }),
   zcode: options => fetchZcodeQuota({
     ...options,
     readBigModelApiKey: process.platform === 'darwin' ? readBigModelApiKey : undefined,

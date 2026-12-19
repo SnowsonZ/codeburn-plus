@@ -83,7 +83,7 @@ export type QuotaSnapshotRecord = {
 }
 
 export type WidgetQuotaEntry = {
-  agent: 'codex' | 'zcode' | 'antigravity'
+  agent: 'codex' | 'zcode' | 'antigravity' | 'opencode'
   accountId: string
   accountLabel: string
   deviceId: string

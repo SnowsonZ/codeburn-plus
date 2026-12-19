@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 let directory = URL(fileURLWithPath: CommandLine.arguments[1])
-let iconNames = ["codex", "zcode", "antigravity", "claude", "gemini"]
+let iconNames = ["codex", "zcode", "antigravity", "opencode", "claude", "gemini"]
 let canvas = NSRect(x: 0, y: 0, width: 64, height: 64)
 var icons: [String: String] = [:]
 

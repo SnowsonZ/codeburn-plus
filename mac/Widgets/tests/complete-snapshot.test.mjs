@@ -26,7 +26,7 @@ struct SnapshotValidationTest {
         precondition(5 * compactGrid.rowHeight + compactGrid.dividerHeight + 6 * compactGrid.spacing + compactGrid.headingHeight <= 77)
 
         let timestamp = "2026-11-20T16:00:00.000Z"
-        let ids = ["codex", "zcode", "antigravity"]
+        let ids = ["codex", "zcode", "antigravity", "opencode"]
         let day = "2026-11-20"
         let usage: [String: Any] = [
             "day": day, "updatedAt": timestamp,
@@ -87,6 +87,21 @@ struct SnapshotValidationTest {
         precondition(QuotaAgent(id: .codex, windows: []).preferredWindow(atCommit: commit) == nil)
         let grid = WidgetCard(card: .quota, entry: .init(date: after, snapshot: full))
         _ = grid.body
+        let monthly = QuotaWindow(label: "Monthly", percent: 0.8, resetsAt: nil)
+        let shorter = QuotaWindow(label: "5-hour", percent: 0.1, resetsAt: nil)
+        let weekly = QuotaWindow(label: "Weekly", percent: 0.4, resetsAt: nil)
+        precondition(monthly.accountPeriod == .monthly && weekly.accountPeriod == .weekly)
+        let monthlyModel = QuotaWindow(label: "Gemini Models · Monthly", percent: 0.3, resetsAt: nil)
+        precondition(monthlyModel.modelPeriod == .monthly)
+        let modelShort = QuotaWindow(label: "Gemini Models · Five Hour", percent: 0.1, resetsAt: nil)
+        let modelWeek = QuotaWindow(label: "Gemini Models · Weekly", percent: 0.4, resetsAt: nil)
+        let modelRows = modelQuotaRows([modelShort, modelWeek, monthlyModel])
+        precondition(modelRows.count == 1 && modelRows[0].fiveHours?.percent == 0.1
+            && modelRows[0].weekly?.percent == 0.4 && modelRows[0].monthly?.percent == 0.3)
+        let opencode = QuotaAgent(id: .opencode, windows: [shorter, weekly, monthly])
+        precondition(opencode.preferredWindow(atCommit: after)?.label == "Monthly")
+        let tighterShort = QuotaAgent(id: .opencode, windows: [QuotaWindow(label: "5-hour", percent: 0.95, resetsAt: nil), weekly, monthly])
+        precondition(tighterShort.preferredWindow(atCommit: after)?.label == "5-hour")
 
         let file = URL(fileURLWithPath: CommandLine.arguments[1])
         try? FileManager.default.removeItem(at: file)
@@ -132,6 +147,7 @@ struct SnapshotValidationTest {
                 ["id": "codex", "tokens": 1500, "input": 1000, "cached": 600],
                 ["id": "zcode", "tokens": 400, "input": 300, "cached": 100],
                 ["id": "antigravity", "tokens": 0, "input": 0, "cached": 0],
+                ["id": "opencode", "tokens": 0, "input": 0, "cached": 0],
             ],
             "days": (14...20).map { d -> [String: Any] in
                 ["day": "2026-11-\\(d)", "tokens": d == 20 ? 1900 : 0]
@@ -147,11 +163,21 @@ struct SnapshotValidationTest {
             "agents": [
                 ["id": "codex", "windows": [["label": "Weekly", "percent": 0.4, "resetsAt": NSNull()]]],
                 ["id": "zcode", "windows": [["label": "Weekly", "percent": 0.2, "resetsAt": NSNull()]]],
+                ["id": "opencode", "windows": [
+                    ["label": "5-hour", "percent": 0, "resetsAt": NSNull()],
+                    ["label": "Weekly", "percent": 0.49, "resetsAt": NSNull()],
+                    ["label": "Monthly", "percent": 0.24, "resetsAt": NSNull()],
+                ]],
             ],
             "entries": [
                 ["agent": "codex", "accountId": "codex:work", "accountLabel": "Work", "deviceId": "mbp", "updatedAt": timestamp, "windows": [["label": "Weekly", "percent": 0.4, "resetsAt": NSNull()]]],
                 ["agent": "codex", "accountId": "codex:pers", "accountLabel": "Personal", "deviceId": "home", "updatedAt": timestamp, "windows": [["label": "Weekly", "percent": 0.8, "resetsAt": NSNull()]]],
                 ["agent": "zcode", "accountId": "zcode:main", "accountLabel": "ZMain", "deviceId": "home", "updatedAt": timestamp, "windows": [["label": "Weekly", "percent": 0.2, "resetsAt": NSNull()]]],
+                ["agent": "opencode", "accountId": "opencode-aaaaaaaaaaaa", "accountLabel": "OpenCode Go", "deviceId": "mbp", "updatedAt": timestamp, "windows": [
+                    ["label": "5-hour", "percent": 0, "resetsAt": NSNull()],
+                    ["label": "Weekly", "percent": 0.49, "resetsAt": NSNull()],
+                    ["label": "Monthly", "percent": 0.24, "resetsAt": NSNull()],
+                ]],
             ],
         ]
         let v2Root: [String: Any] = [
