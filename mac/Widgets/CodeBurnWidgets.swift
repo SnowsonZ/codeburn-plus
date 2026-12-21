@@ -300,7 +300,7 @@ private struct Snapshot: Decodable {
                 }
                 guard recordsValid else { return false }
             }
-            if let entries = quota.entries, !entries.isEmpty {
+            if let entries = quota.entries {
                 return entries.allSatisfy { entry in
                     Self.validWindows(entry.windows, for: entry.agent)
                 }
@@ -352,6 +352,7 @@ private struct Snapshot: Decodable {
         let newUsage = UsageSnapshot(day: usage.day, updatedAt: usage.updatedAt, agents: newAgents, days: newDays, records: matchingRecords)
 
         let matchingEntries = (quota.entries ?? []).filter { entry in
+            guard !entry.windows.isEmpty else { return false }
             if let devFilter {
                 let matchesPrimary = entry.deviceId == devFilter
                 let matchesAny = entry.deviceIds?.contains(devFilter) ?? false
@@ -364,18 +365,14 @@ private struct Snapshot: Decodable {
         var newQuotaAgents: [QuotaAgent] = []
         for agent in Agent.allCases {
             let group = matchingEntries.filter { $0.agent == agent }
-            if group.isEmpty {
-                if agent != .antigravity {
-                    newQuotaAgents.append(QuotaAgent(id: agent, windows: []))
-                }
-                continue
-            }
+            guard !group.isEmpty else { continue }
             // Pick the entry with lowest remaining active window for compact/small views.
             let chosen = group.min { a, b in
                 let aMin = a.windows.filter { commitDate.map($0.isActive) ?? true }.map(\.remaining).min() ?? 1
                 let bMin = b.windows.filter { commitDate.map($0.isActive) ?? true }.map(\.remaining).min() ?? 1
                 return aMin < bMin
             } ?? group[0]
+            guard !chosen.windows.isEmpty else { continue }
             newQuotaAgents.append(QuotaAgent(
                 id: agent,
                 windows: chosen.windows,
@@ -1170,30 +1167,39 @@ private struct WidgetCard: View {
     }
 
     private func expandedQuotaAgents(_ quota: QuotaSnapshot) -> [QuotaAgent] {
-        guard let entries = quota.entries, !entries.isEmpty else {
-            return quota.agents
+        var rows: [QuotaAgent]
+        if let entries = quota.entries, !entries.isEmpty {
+            let nonAgyEntries = entries.filter { $0.agent != .antigravity && !$0.windows.isEmpty }
+            let hasMultiPerAgent = Dictionary(grouping: nonAgyEntries, by: \.agent).values.contains { $0.count > 1 }
+            if hasMultiPerAgent {
+                rows = nonAgyEntries.map { entry in
+                    QuotaAgent(id: entry.agent, windows: entry.windows, stale: entry.stale, accountLabel: entry.accountLabel)
+                }
+                if let agy = quota.agents.first(where: { $0.id == .antigravity && !$0.windows.isEmpty }) {
+                    rows.append(agy)
+                }
+            } else {
+                rows = quota.agents
+            }
+        } else {
+            rows = quota.agents
         }
-        let nonAgyEntries = entries.filter { $0.agent != .antigravity }
-        let hasMultiPerAgent = Dictionary(grouping: nonAgyEntries, by: \.agent).values.contains { $0.count > 1 }
-        guard hasMultiPerAgent else { return quota.agents }
-
-        var rows: [QuotaAgent] = nonAgyEntries.map { entry in
-            QuotaAgent(id: entry.agent, windows: entry.windows, stale: entry.stale, accountLabel: entry.accountLabel)
-        }
-        if let agy = quota.agents.first(where: { $0.id == .antigravity }) {
-            rows.append(agy)
-        }
-        return rows
+        // Expired, invalid, or disconnected plans are treated as unsubscribed.
+        return rows.filter { !$0.windows.isEmpty }
     }
 
     @ViewBuilder
     private func quotas(_ quota: QuotaSnapshot) -> some View {
-        if wide {
+        let rows = expandedQuotaAgents(quota)
+        if rows.isEmpty {
+            empty(copy("未订阅套餐", "No active plans"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        } else if wide {
             quotaTable(quota)
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(quota.agents, id: \.id.rawValue) { row in
-                    if row.id != quota.agents.first?.id { Spacer(minLength: 2) }
+                ForEach(rows, id: \.id.rawValue) { row in
+                    if row.id != rows.first?.id { Spacer(minLength: 2) }
                     if let window = row.preferredWindow(atCommit: parseDate(quota.updatedAt)) {
                         let expired = !window.isActive(at: entry.date)
                         VStack(alignment: .leading, spacing: 3) {
@@ -1219,12 +1225,6 @@ private struct WidgetCard: View {
                             quotaBar(window).opacity(expired ? 0.55 : 1)
                         }
                         .accessibilityElement(children: .combine)
-                    } else {
-                        HStack {
-                            quotaSourceIcon(row)
-                            Spacer(minLength: 0)
-                            unavailableQuotaValue
-                        }
                     }
                 }
             }
@@ -1244,36 +1244,28 @@ private struct WidgetCard: View {
             let compactAccounts = antigravity == nil && accounts.count <= 2
             VStack(alignment: .leading, spacing: metrics.spacing) {
                 ForEach(Array(accounts.enumerated()), id: \.offset) { _, account in
-                    if account.windows.isEmpty {
-                        quotaUnavailableRow(account, metrics: metrics, width: width)
-                    } else {
-                        quotaDataRow(identity: quotaSourceIcon(account, size: metrics.iconSize),
-                                     windows: account.windows, metrics: metrics, width: width)
-                    }
+                    quotaDataRow(identity: quotaSourceIcon(account, size: metrics.iconSize),
+                                 windows: account.windows, metrics: metrics, width: width)
                 }
                 if let antigravity {
-                    if models.isEmpty {
-                        quotaUnavailableRow(antigravity, metrics: metrics, width: width)
-                    } else {
-                        HStack(spacing: 0) {
-                            quotaSourceIcon(antigravity, size: min(19, max(7, metrics.dividerHeight - 1)))
-                                .frame(width: quotaIdentityWidth, height: metrics.dividerHeight, alignment: .leading)
-                            Spacer().frame(width: rowGap)
-                            HStack(spacing: 6) {
-                                Rectangle().fill(ruleColor).frame(height: 1).accessibilityHidden(true)
-                                if models.count > metrics.modelLimit {
-                                    let extra = models.count - metrics.modelLimit
-                                    Text("+\(extra)").font(.system(size: 9)).foregroundStyle(secondaryColor)
-                                        .accessibilityLabel(copy("另有 \(extra) 条额度", "\(extra) more quota rows"))
-                                }
+                    HStack(spacing: 0) {
+                        quotaSourceIcon(antigravity, size: min(19, max(7, metrics.dividerHeight - 1)))
+                            .frame(width: quotaIdentityWidth, height: metrics.dividerHeight, alignment: .leading)
+                        Spacer().frame(width: rowGap)
+                        HStack(spacing: 6) {
+                            Rectangle().fill(ruleColor).frame(height: 1).accessibilityHidden(true)
+                            if models.count > metrics.modelLimit {
+                                let extra = models.count - metrics.modelLimit
+                                Text("+\(extra)").font(.system(size: 9)).foregroundStyle(secondaryColor)
+                                    .accessibilityLabel(copy("另有 \(extra) 条额度", "\(extra) more quota rows"))
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(width: width, height: metrics.dividerHeight)
-                        ForEach(models.prefix(metrics.modelLimit)) { model in
-                            quotaDataRow(identity: modelQuotaIconCell(model.group, height: metrics.rowHeight),
-                                         windows: model.windows, metrics: metrics, width: width)
-                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(width: width, height: metrics.dividerHeight)
+                    ForEach(models.prefix(metrics.modelLimit)) { model in
+                        quotaDataRow(identity: modelQuotaIconCell(model.group, height: metrics.rowHeight),
+                                     windows: model.windows, metrics: metrics, width: width)
                     }
                 }
             }
@@ -1318,24 +1310,6 @@ private struct WidgetCard: View {
 
     private func quotaIconCell<Icon: View>(_ icon: Icon, height: CGFloat) -> some View {
         icon.frame(width: quotaIdentityWidth, height: height, alignment: .leading)
-    }
-
-    private var unavailableQuotaValue: some View {
-        Text(copy("额度暂不可用", "Quota unavailable"))
-            .font(.system(size: large ? 12 : 10, weight: .medium))
-            .foregroundStyle(secondaryColor)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-    }
-
-    private func quotaUnavailableRow(_ agent: QuotaAgent, metrics: QuotaGridMetrics, width: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            quotaSourceIcon(agent, size: metrics.iconSize)
-                .frame(width: quotaIdentityWidth, height: metrics.rowHeight, alignment: .leading)
-            unavailableQuotaValue
-                .frame(maxWidth: .infinity, alignment: .trailing)
-        }
-        .frame(width: width, height: metrics.rowHeight, alignment: .leading)
     }
 
     private func quotaSourceIcon(_ agent: QuotaAgent, size: CGFloat? = nil) -> some View {

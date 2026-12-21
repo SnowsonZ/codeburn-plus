@@ -152,18 +152,14 @@ export function stabilizeQuota(raw: QuotaProvider[], known: Map<string, QuotaKno
       }
     }
     if (isWaiting(provider)) {
-      // A provider that has already shown real numbers keeps them through a
-      // transient miss (e.g. a manual Refresh where the serve was busy bringing
-      // another provider online): never blank connected bars back to "Waiting…".
-      if (provider.provider !== 'antigravity' && prev?.last.connection === 'connected') {
-        known.set(key, { last: prev.last, strikes: 0 })
+      const waitingSince = prev?.waitingSince ?? now
+      // Short manual-refresh races keep the previous live bars; a stale plan
+      // must not stay "connected" forever once fresh quota cannot be confirmed.
+      if (provider.provider !== 'antigravity' && prev?.last.connection === 'connected' && now - waitingSince < WAITING_CAP_MS) {
+        known.set(key, { last: prev.last, strikes: 0, waitingSince })
         out.push(prev.last)
         continue
       }
-      // A genuinely cold provider that has never returned data shows "Waiting…",
-      // and past the cap escalates to a terminal, actionable error rather than
-      // spinning forever.
-      const waitingSince = prev?.waitingSince ?? now
       if (now - waitingSince >= WAITING_CAP_MS) {
         known.set(key, { last: provider, strikes: 0, waitingSince })
         out.push({ ...provider, connection: 'terminalFailure', connectable: true, footerLines: [t('plans.quota.couldNotReach', { name: PROVIDER_NAMES[provider.provider] })] })
@@ -211,7 +207,7 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
   const lastForced = useRef(`${userRefreshToken}:${reconnectNonce}`)
   const disabledProviders = readDisabledProviders()
   const scopeKey = deviceAccountScopeKey(deviceAccountScope)
-  const quotaMemoKey = `quota-agy-usage-v1|${[...disabledProviders].sort().join(',')}`
+  const quotaMemoKey = `quota-agy-usage-v2|${[...disabledProviders].sort().join(',')}`
   const quota = usePolled<QuotaProvider[]>(() => {
     const key = `${userRefreshToken}:${reconnectNonce}`
     const force = key !== lastForced.current
@@ -219,7 +215,7 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
     return typeof codeburn.getMergedQuota === 'function'
       ? codeburn.getMergedQuota(force, disabledProviders)
       : codeburn.getQuota(force, disabledProviders)
-  }, [refreshToken, userRefreshToken, reconnectNonce, bigModelRevision, quotaMemoKey], { memoKey: quotaMemoKey })
+  }, [refreshToken, userRefreshToken, reconnectNonce, bigModelRevision, quotaMemoKey], { memoKey: quotaMemoKey, persist: false })
   const reconnect = () => setReconnectNonce(value => value + 1)
   const budgetReport = usePolled<StatusJson>(() => {
     return deviceAccountScope
@@ -238,6 +234,11 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
   const visibleQuota = quota.lastSuccessAt === null || quota.error
     ? filteredQuota?.filter(row => row.provider !== 'antigravity') ?? null
     : filteredQuota
+  // Only a live connected plan is rendered in the quota grid. Expired, stale,
+  // disconnected, or unverifiable plans are treated as unsubscribed and hidden;
+  // keychain setup/denial cards remain so the user can still unlock or check.
+  const subscribedQuota = visibleQuota?.filter(row =>
+    row.connection === 'connected' || row.connection === 'keychainUnchecked' || row.connection === 'accessDenied') ?? null
 
   return (
     <>
@@ -253,14 +254,19 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
       </div>
       <div className={motionClass('body', 'section-fade')}>
         {budgetReport.data && budgetReport.error && <StaleBanner error={budgetReport.error} />}
-        {renderQuota(visibleQuota, quota.error, reconnect, () => setBigModelRevision(value => value + 1), scoped)}
+        {renderQuota(subscribedQuota, quota.error, reconnect, scoped)}
+        {codeburn.platform === 'darwin' && codeburn.setBigModelApiKey && (
+          <div className="bigmodel-key-control">
+            <BigModelKeyForm onChanged={() => setBigModelRevision(value => value + 1)} />
+          </div>
+        )}
         {renderBudgetPlans(budgetReport.data, budgetReport.error, manualPlans)}
       </div>
     </>
   )
 }
 
-function renderQuota(data: QuotaProvider[] | null, error: ReturnType<typeof usePolled<QuotaProvider[]>>['error'], onReconnect: () => void, onBigModelChange: () => void, scoped: boolean) {
+function renderQuota(data: QuotaProvider[] | null, error: ReturnType<typeof usePolled<QuotaProvider[]>>['error'], onReconnect: () => void, scoped: boolean) {
   if (!data) {
     if (error) {
       return (
@@ -282,7 +288,7 @@ function renderQuota(data: QuotaProvider[] | null, error: ReturnType<typeof useP
 
   return (
     <div className="plans-grid">
-      {data.map(provider => <QuotaPanel key={quotaKey(provider)} quota={provider} onReconnect={onReconnect} onBigModelChange={onBigModelChange} />)}
+      {data.map(provider => <QuotaPanel key={quotaKey(provider)} quota={provider} onReconnect={onReconnect} />)}
     </div>
   )
 }
@@ -323,10 +329,9 @@ function formatQuotaUpdatedAt(iso?: string): string | null {
   return new Intl.DateTimeFormat(localeTag(), { hour: '2-digit', minute: '2-digit' }).format(date)
 }
 
-function QuotaPanel({ quota, onReconnect, onBigModelChange }: {
+function QuotaPanel({ quota, onReconnect }: {
   quota: QuotaProvider
   onReconnect: () => void
-  onBigModelChange: () => void
 }) {
   const providerName = PROVIDER_NAMES[quota.provider]
   const updatedTime = formatQuotaUpdatedAt(quota.updatedAt)
@@ -346,9 +351,6 @@ function QuotaPanel({ quota, onReconnect, onBigModelChange }: {
       <CardEmboss provider={quota.provider} />
       <QuotaContent quota={quota} onReconnect={onReconnect} />
       {updatedTime ? <div className="quota-footer"><span>{t('plans.quota.updatedAt', { time: updatedTime })}</span></div> : null}
-      {quota.provider === 'zcode' && codeburn.platform === 'darwin' && codeburn.setBigModelApiKey && (
-        <BigModelKeyForm onChanged={onBigModelChange} />
-      )}
     </Panel>
   )
 }

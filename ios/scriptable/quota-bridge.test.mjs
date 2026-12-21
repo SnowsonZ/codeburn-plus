@@ -73,10 +73,14 @@ test('private endpoint projects only quota fields and fails closed without a usa
     const expandedBody = await expanded.json()
     assert.deepEqual(expandedBody.quota.agents.find(agent => agent.id === 'antigravity'), { ...agy, stale: false })
     assert.deepEqual(expandedBody.quota.agents.find(agent => agent.id === 'opencode'), { ...opencode, stale: false })
-    for (const bad of [{ ...agy, id: 'codex' }, { ...agy, windows: [] }, { ...agy, stale: true }]) {
+    for (const bad of [{ ...agy, id: 'codex' }, { ...agy, stale: true }]) {
       await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, bad, opencode] } })
       assert.equal((await fetch(snapshotUrl, { headers })).status, 503)
     }
+    await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, { ...agy, windows: [] }, opencode] } })
+    const withoutEmpty = await fetch(snapshotUrl, { headers })
+    assert.equal(withoutEmpty.status, 200)
+    assert.equal((await withoutEmpty.json()).quota.agents.some(agent => agent.id === 'antigravity'), false)
     await save(generation)
     const response = await fetch(url, { headers })
     assert.equal(response.status, 200)
@@ -213,6 +217,60 @@ test('serves legacy three-agent snapshots unchanged while the Mac app is updated
     const modern = await current.json()
     assert.deepEqual(modern.usage.agents.map(agent => agent.id), ['codex', 'zcode', 'antigravity', 'opencode'])
     assert(modern.quota.entries.some(entry => entry.agent === 'opencode'))
+  } finally {
+    if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('omits unsubscribed v2 quota agents and accepts an empty plan list', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codeburn-quota-empty-'))
+  const file = join(dir, 'snapshot.json')
+  const key = randomBytes(32).toString('hex')
+  const server = quotaServer(key, file).listen(0, '127.0.0.1')
+  try {
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${server.address().port}/codeburn-snapshot?v=2`
+    const headers = { Authorization: `Bearer ${key}` }
+    const updatedAt = '2026-11-20T01:00:00.000Z'
+    const base = {
+      version: 2, updatedAt,
+      devices: [{ id: 'dev-a', name: 'Mac', online: true, lastSyncAt: updatedAt }],
+      accounts: [],
+      usage: {
+        updatedAt, day: '2026-11-20',
+        agents: [
+          { id: 'codex', tokens: 0, input: 0, cached: 0 },
+          { id: 'zcode', tokens: 0, input: 0, cached: 0 },
+          { id: 'antigravity', tokens: 0, input: 0, cached: 0 },
+          { id: 'opencode', tokens: 0, input: 0, cached: 0 },
+        ],
+        days: Array.from({ length: 7 }, (_, i) => ({ day: `2026-11-${14 + i}`, tokens: 0 })),
+        records: [],
+      },
+    }
+    await writeFile(file, JSON.stringify({ ...base, quota: {
+      updatedAt,
+      agents: [
+        { id: 'codex', windows: [{ label: 'Weekly', percent: 0.2, resetsAt: null }] },
+        { id: 'zcode', windows: [], stale: true },
+      ],
+      entries: [
+        { agent: 'codex', accountId: 'codex-a', accountLabel: 'Codex', deviceId: 'dev-a', updatedAt, windows: [{ label: 'Weekly', percent: 0.2, resetsAt: null }] },
+      ],
+    } }), { mode: 0o600 })
+    const partial = await fetch(url, { headers })
+    assert.equal(partial.status, 200)
+    const partialBody = await partial.json()
+    assert.deepEqual(partialBody.quota.agents.map(agent => agent.id), ['codex'])
+    assert.deepEqual(partialBody.quota.entries.map(entry => entry.agent), ['codex'])
+
+    await writeFile(file, JSON.stringify({ ...base, quota: { updatedAt, agents: [], entries: [] } }), { mode: 0o600 })
+    const none = await fetch(url, { headers })
+    assert.equal(none.status, 200)
+    const noneBody = await none.json()
+    assert.deepEqual(noneBody.quota.agents, [])
+    assert.deepEqual(noneBody.quota.entries, [])
   } finally {
     if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
     await rm(dir, { recursive: true, force: true })

@@ -28,7 +28,7 @@ describe('widget Antigravity sample', () => {
     expect(snapshot.usage.records.find(record => record.agent === 'zcode')).toMatchObject({ accountId: 'unattributed', tokens: 11 })
     expect(snapshot.quota.entries.some(entry => entry.agent === 'zcode')).toBe(false)
     expect(snapshot.quota.entries.find(entry => entry.agent === 'codex')?.windows).toEqual([window])
-    expect(snapshot.quota.agents.find(agent => agent.id === 'zcode')).toEqual({ id: 'zcode', windows: [], stale: true })
+    expect(snapshot.quota.agents.find(agent => agent.id === 'zcode')).toBeUndefined()
     await reader(new AbortController().signal)
     expect(readKey).toHaveBeenCalledOnce()
     finish('new')
@@ -105,7 +105,7 @@ describe('widget Antigravity sample', () => {
     expect(run).toHaveBeenCalledTimes(2)
   })
 
-  it('includes connected OpenCode Go quota and keeps a disconnected opencode row unavailable', async () => {
+  it('includes connected OpenCode Go quota and omits a disconnected opencode plan', async () => {
     const now = Date.parse('2026-11-20T12:00:00Z')
     const opencodeWindow = [
       { label: '5-hour', percent: 0.1, resetsAt: null },
@@ -137,7 +137,30 @@ describe('widget Antigravity sample', () => {
     })
     const offlineRows = await disconnected(new AbortController().signal)
     const offline = buildWidgetSnapshotV2({ reports, quotaRows: offlineRows, now: new Date(now) })!
-    expect(offline.quota.agents.find(agent => agent.id === 'opencode')).toEqual({ id: 'opencode', windows: [] })
+    expect(offline.quota.agents.find(agent => agent.id === 'opencode')).toBeUndefined()
     expect(offline.quota.entries.some(entry => entry.agent === 'opencode')).toBe(false)
+  })
+
+  it('returns unavailable quota rows instead of rejecting the whole widget round', async () => {
+    const terminal = createWidgetQuotaReader({
+      now: () => Date.parse('2026-11-20T12:00:00Z'), readBackoff: async () => null,
+      poll: {
+        codex: async () => ({ quota: row('codex') }),
+        zcode: async () => ({ quota: { provider: 'zcode', connection: 'terminalFailure', primary: null, details: [], planLabel: null, footerLines: ['BigModel rejected the Coding Plan API key.'] } }),
+      },
+    })
+    const terminalRows = await terminal(new AbortController().signal)
+    expect(terminalRows.map(item => [item.provider, item.connection])).toEqual([['codex', 'connected'], ['zcode', 'terminalFailure']])
+
+    const failed = createWidgetQuotaReader({
+      readBackoff: async () => null,
+      poll: {
+        codex: async () => ({ quota: row('codex') }),
+        zcode: async () => { throw new Error('offline') },
+      },
+    })
+    const failedRows = await failed(new AbortController().signal)
+    expect(failedRows[0]).toMatchObject({ provider: 'codex', connection: 'connected' })
+    expect(failedRows[1]).toMatchObject({ provider: 'zcode', connection: 'transientFailure', primary: null, details: [] })
   })
 })

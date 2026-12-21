@@ -160,18 +160,19 @@ function readDurableMemo<T>(key: string): { value: T; at: number; durable: true;
   }
 }
 
-function memoGet<T>(key: string): { value: T; at: number; durable?: boolean; sizeChars?: number } | undefined {
+function memoGet<T>(key: string, allowDurable = true): { value: T; at: number; durable?: boolean; sizeChars?: number } | undefined {
   const memory = memoStore.get(key) as { value: T; at: number; durable?: boolean; sizeChars?: number } | undefined
   if (memory) {
     memoPut(key, memory)
     return memory
   }
+  if (!allowDurable) return undefined
   const durable = readDurableMemo<T>(key)
   if (durable) memoPut(key, durable)
   return durable
 }
 
-function memoSet(key: string, value: unknown): void {
+function memoSet(key: string, value: unknown, allowDurable = true): void {
   const at = Date.now()
   let json: string | undefined
   try { json = JSON.stringify(value) } catch { /* memory-only fallback */ }
@@ -184,7 +185,7 @@ function memoSet(key: string, value: unknown): void {
   memoPut(key, entry)
   // Partial hydration and stale read-only reports are useful last-good data for
   // the current renderer, but must never become the restart-time exact answer.
-  if (!isCompleteReport(value) || persistencePaused) return
+  if (!allowDurable || !isCompleteReport(value) || persistencePaused) return
   try {
     const storage = globalThis.localStorage
     if (!storage) return
@@ -425,6 +426,7 @@ export function usePolled<T>(
     enabled?: boolean
     memoKey?: string
     coalescePending?: boolean
+    persist?: boolean
     cadence?: 'live' | { slowMs: number }
     subscribeChanges?: boolean
     retryIncomplete?: boolean
@@ -432,6 +434,7 @@ export function usePolled<T>(
     retryIncompleteDelayMs?: number
   } = {},
 ): Polled<T> {
+  const persist = opts.persist !== false
   const cadence = useContext(RefreshCadenceContext)
   const slow = opts.cadence && opts.cadence !== 'live' ? opts.cadence.slowMs : null
   const intervalMs = opts.intervalMs !== undefined
@@ -441,9 +444,9 @@ export function usePolled<T>(
       : Math.max(slow, cadence.intervalMs)
   const enabled = opts.enabled ?? true
   const memoKey = opts.memoKey
-  const [data, setData] = useState<T | null>(() => (memoKey ? memoGet<T>(memoKey)?.value ?? null : null))
+  const [data, setData] = useState<T | null>(() => (memoKey ? memoGet<T>(memoKey, persist)?.value ?? null : null))
   const [dataKey, setDataKey] = useState<string | null>(() =>
-    memoKey && memoGet<T>(memoKey) !== undefined ? memoKey : null)
+    memoKey && memoGet<T>(memoKey, persist) !== undefined ? memoKey : null)
   const [error, setError] = useState<CliError | null>(null)
   const [errorKey, setErrorKey] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -491,7 +494,7 @@ export function usePolled<T>(
     // always cached, so a background refresh never blanks.)
     let servedCached = false
     if (memoKey) {
-      const cached = memoGet<T>(memoKey)
+      const cached = memoGet<T>(memoKey, persist)
       if (cached !== undefined) {
         setData(cached.value)
         setDataKey(memoKey)
@@ -605,7 +608,7 @@ export function usePolled<T>(
           setLastSuccessAt(at)
           lastSuccessRef.current = at
         }
-        if (memoKey) memoSet(memoKey, result)
+        if (memoKey) memoSet(memoKey, result, persist)
       })
       .catch(err => {
         if (epochRef.current !== epoch) return
@@ -758,7 +761,7 @@ export function usePolled<T>(
   // already memoized, expose that matching value immediately instead. This
   // keeps the selected filter and every visible number consistent per frame,
   // not merely after effects have run.
-  const renderMemo = memoKey ? memoGet<T>(memoKey) : undefined
+  const renderMemo = memoKey ? memoGet<T>(memoKey, persist) : undefined
   const keyMismatch = memoKey !== undefined && dataKey !== memoKey
   const renderedData = keyMismatch ? renderMemo?.value ?? null : data
   const renderedDataKey = keyMismatch ? (renderMemo ? memoKey : null) : dataKey

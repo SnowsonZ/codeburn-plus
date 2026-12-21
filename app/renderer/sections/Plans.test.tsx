@@ -124,7 +124,7 @@ describe('Plans', () => {
     getQuota.mockResolvedValue(quotaProviders())
   })
 
-  it('renders live quota windows, tier, severity, disconnected hint, and manual plans below', async () => {
+  it('renders live quota windows, tier, severity, and manual plans below without disconnected plans', async () => {
     getPlans.mockResolvedValue(statusWithPlans)
 
     const { container } = render(<Plans period="30days" />)
@@ -134,7 +134,8 @@ describe('Plans', () => {
     expect(screen.getByText('92% used · resets in 3d 14h')).toBeInTheDocument()
     expect(container.querySelector('[data-testid="quota-track-5-hour"] i')).toHaveClass('accent')
     expect(container.querySelector('[data-testid="quota-track-Weekly"] i')).toHaveClass('bad')
-    expect(screen.getByText('Not connected. Log in with the Codex CLI.')).toBeInTheDocument()
+    expect(screen.queryByText('Not connected. Log in with the Codex CLI.')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'How to connect' })).not.toBeInTheDocument()
 
     expect(screen.getByRole('heading', { name: 'Budget plans' })).toBeInTheDocument()
     expect(screen.getByText('Cursor Pro')).toBeInTheDocument()
@@ -233,7 +234,8 @@ describe('Plans', () => {
 
     render(<Plans period="month" />)
 
-    expect(await screen.findByText('Not connected. Log in with the Codex CLI.')).toBeInTheDocument()
+    expect(await screen.findByText('Max 20x')).toBeInTheDocument()
+    expect(screen.queryByText('Not connected. Log in with the Codex CLI.')).not.toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Budget plans' })).not.toBeInTheDocument()
   })
 
@@ -260,6 +262,10 @@ describe('Plans', () => {
 
   it('forces a quota refresh only from Refresh or ⌘R, never from a refreshToken bump', async () => {
     getPlans.mockResolvedValue(statusWithPlans)
+    getQuota.mockResolvedValue([
+      quotaProviders()[0]!,
+      { provider: 'codex', connection: 'accessDenied', primary: null, details: [], planLabel: null, footerLines: [] },
+    ])
 
     const { rerender } = render(<Plans period="30days" refreshToken={0} />)
     await screen.findByText('Max 20x')
@@ -296,19 +302,15 @@ describe('Plans', () => {
     expect(screen.getByText('permission denied; grant Full Disk Access')).toHaveStyle({ color: 'var(--warn)' })
   })
 
-  it('expands the Connect affordance and forces a keychain refresh from Refresh', async () => {
+  it('hides disconnected plans as unsubscribed instead of showing Connect affordances', async () => {
     getPlans.mockResolvedValue(statusWithPlans)
 
     render(<Plans period="30days" />)
 
-    const connect = await screen.findByRole('button', { name: 'How to connect' })
-    expect(screen.getByText('Not connected. Log in with the Codex CLI.')).toBeInTheDocument()
-    fireEvent.click(connect)
-    expect(screen.getByText('codex login')).toBeInTheDocument()
-
-    getQuota.mockClear()
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
-    await waitFor(() => expect(getQuota).toHaveBeenCalledWith(true, []))
+    expect(await screen.findByText('Max 20x')).toBeInTheDocument()
+    expect(screen.queryByText('Not connected. Log in with the Codex CLI.')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'How to connect' })).not.toBeInTheDocument()
+    expect(screen.queryByText('codex login')).not.toBeInTheDocument()
   })
 
   it('offers to read the Claude login instead of claiming it is disconnected', async () => {
@@ -331,7 +333,7 @@ describe('Plans', () => {
     await waitFor(() => expect(getQuota).toHaveBeenCalledWith(true, []))
   })
 
-  it('renders the honest rate-limited note on a 429 backoff, per provider owner', async () => {
+  it('hides rate-limited or stale providers instead of showing unavailable cards', async () => {
     getPlans.mockResolvedValue(baseStatus)
     getQuota.mockResolvedValue([
       { provider: 'claude', connection: 'transientFailure', rateLimited: true, primary: null, details: [], planLabel: null, footerLines: [] },
@@ -340,23 +342,22 @@ describe('Plans', () => {
 
     render(<Plans period="30days" />)
 
-    expect(await screen.findByText('Anthropic rate limited the quota endpoint, retrying in a few minutes')).toBeInTheDocument()
-    expect(screen.getByText('OpenAI rate limited the quota endpoint, retrying in a few minutes')).toBeInTheDocument()
-    // The rate-limited note replaces the generic waiting copy.
+    expect(await screen.findByText('No quota providers available.')).toBeInTheDocument()
+    expect(screen.queryByText('Anthropic rate limited the quota endpoint, retrying in a few minutes')).not.toBeInTheDocument()
+    expect(screen.queryByText('OpenAI rate limited the quota endpoint, retrying in a few minutes')).not.toBeInTheDocument()
     expect(screen.queryByText('Waiting on the CLI…')).not.toBeInTheDocument()
   })
 
-  it('falls back to the generic waiting note when a transient failure is not rate limited', async () => {
+  it('hides a transient failure without live quota instead of showing a waiting card', async () => {
     getPlans.mockResolvedValue(baseStatus)
     getQuota.mockResolvedValue([
       { provider: 'claude', connection: 'transientFailure', rateLimited: false, primary: null, details: [], planLabel: null, footerLines: [] },
     ])
 
-    const { container } = render(<Plans period="30days" />)
-    const q = within(container)
+    render(<Plans period="30days" />)
 
-    expect(await q.findByText('Waiting on the CLI…')).toBeInTheDocument()
-    expect(q.queryByText(/rate limited the quota endpoint/)).not.toBeInTheDocument()
+    expect(await screen.findByText('No quota providers available.')).toBeInTheDocument()
+    expect(screen.queryByText('Waiting on the CLI…')).not.toBeInTheDocument()
   })
 
   const connectedClaude: QuotaProvider = {
@@ -395,7 +396,7 @@ describe('Plans', () => {
     expect(screen.queryByText(/Not connected/)).not.toBeInTheDocument()
   })
 
-  it('debounces a single disconnected poll but still surfaces a sustained disconnect', async () => {
+  it('debounces a single disconnected poll then treats sustained disconnect as unsubscribed', async () => {
     __resetPolledMemo()
     getPlans.mockResolvedValue(baseStatus)
     getQuota.mockReset()
@@ -409,11 +410,13 @@ describe('Plans', () => {
 
     rerender(<Plans period="30days" refreshToken={1} />) // single disconnect — debounced
     await waitFor(() => expect(getQuota).toHaveBeenCalledTimes(2))
-    expect(screen.queryByText(/Not connected/)).not.toBeInTheDocument()
+    expect(screen.getByText('Max 20x')).toBeInTheDocument()
 
     rerender(<Plans period="30days" refreshToken={2} />) // second consecutive disconnect — real
     await waitFor(() => expect(getQuota).toHaveBeenCalledTimes(3))
-    expect(await screen.findByText(/Not connected/)).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByText('Max 20x')).not.toBeInTheDocument())
+    expect(screen.getByText('No quota providers available.')).toBeInTheDocument()
+    expect(screen.queryByText(/Not connected/)).not.toBeInTheDocument()
   })
 
   it('says which keychain refusal it was when the provider names it', async () => {
@@ -440,32 +443,34 @@ describe('Plans', () => {
     expect(screen.getByText('locked')).toBeInTheDocument()
   })
 
-  it('adds the Connect affordance to a login-expired error, keeping its message', async () => {
+  it('treats a login-expired terminal error as unsubscribed and hides its quota card', async () => {
     getPlans.mockResolvedValue(baseStatus)
     getQuota.mockReset()
     getQuota.mockResolvedValue([
       { provider: 'kimi', connection: 'terminalFailure', connectable: true, primary: null, details: [], planLabel: null, footerLines: ['Login expired. Run the Kimi CLI once, then refresh.'] },
     ])
 
-    const { container } = render(<Plans period="30days" />)
-    const q = within(container)
+    render(<Plans period="30days" />)
 
-    expect(await q.findByText('Login expired. Run the Kimi CLI once, then refresh.')).toBeInTheDocument()
-    expect(q.getByRole('button', { name: 'How to connect' })).toBeInTheDocument()
+    expect(await screen.findByText('No quota providers available.')).toBeInTheDocument()
+    expect(screen.queryByText('Login expired. Run the Kimi CLI once, then refresh.')).not.toBeInTheDocument()
+    expect(screen.queryByText('Kimi')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'How to connect' })).not.toBeInTheDocument()
   })
 
-  it('leaves a genuinely terminal error (not auth) without a Connect affordance', async () => {
+  it('treats a genuinely terminal plan error as unsubscribed and hides its quota card', async () => {
     getPlans.mockResolvedValue(baseStatus)
     getQuota.mockReset()
     getQuota.mockResolvedValue([
       { provider: 'gemini', connection: 'terminalFailure', primary: null, details: [], planLabel: null, footerLines: ['Your Gemini tier was retired.'] },
     ])
 
-    const { container } = render(<Plans period="30days" />)
-    const q = within(container)
+    render(<Plans period="30days" />)
 
-    expect(await q.findByText('Your Gemini tier was retired.')).toBeInTheDocument()
-    expect(q.queryByRole('button', { name: 'How to connect' })).not.toBeInTheDocument()
+    expect(await screen.findByText('No quota providers available.')).toBeInTheDocument()
+    expect(screen.queryByText('Your Gemini tier was retired.')).not.toBeInTheDocument()
+    expect(screen.queryByText('Gemini')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'How to connect' })).not.toBeInTheDocument()
   })
 
   it('keeps a connected provider\'s bars through a transient "waiting" poll (manual refresh race)', async () => {
@@ -489,25 +494,32 @@ describe('Plans', () => {
     expect(screen.queryByText('Waiting on the CLI…')).not.toBeInTheDocument()
   })
 
-  it('caps a stuck "waiting" state to an actionable Connect after the cap', async () => {
+  it('hides a connected provider once its waiting state exceeds the cap', async () => {
     __resetPolledMemo()
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
     getPlans.mockResolvedValue(baseStatus)
     getQuota.mockReset()
-    const waiting = (): QuotaProvider[] => [
-      { provider: 'gemini', connection: 'transientFailure', rateLimited: false, primary: null, details: [], planLabel: null, footerLines: [] },
+    const connected: QuotaProvider[] = [
+      { provider: 'codex', connection: 'connected', primary: { label: 'Weekly', percent: 0.17, resetsAt: null }, details: [{ label: 'Weekly', percent: 0.17, resetsAt: null }], planLabel: 'Plus', footerLines: [] },
     ]
-    getQuota.mockResolvedValueOnce(waiting()).mockResolvedValue(waiting())
+    const waiting: QuotaProvider[] = [
+      { provider: 'codex', connection: 'transientFailure', rateLimited: false, primary: null, details: [], planLabel: null, footerLines: [] },
+    ]
+    getQuota.mockResolvedValueOnce(connected).mockImplementation(async () => waiting.map(row => ({ ...row })))
 
     const { rerender } = render(<Plans period="30days" refreshToken={0} />)
-    expect(await screen.findByText('Waiting on the CLI…')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'How to connect' })).not.toBeInTheDocument()
+    expect(await screen.findByText('17% used')).toBeInTheDocument()
+
+    rerender(<Plans period="30days" refreshToken={1} />) // brief waiting preserves bars
+    await waitFor(() => expect(getQuota).toHaveBeenCalledTimes(2))
+    expect(screen.getByText('17% used')).toBeInTheDocument()
 
     nowSpy.mockReturnValue(1_000_000 + 25_000) // past the 20s cap
-    rerender(<Plans period="30days" refreshToken={1} />)
-    await waitFor(() => expect(getQuota).toHaveBeenCalledTimes(2))
-    expect(await screen.findByText("Couldn't reach the Gemini CLI.")).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'How to connect' })).toBeInTheDocument()
+    rerender(<Plans period="30days" refreshToken={2} />)
+    await waitFor(() => expect(getQuota).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(screen.queryByText('17% used')).not.toBeInTheDocument())
+    expect(screen.getByText('No quota providers available.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'How to connect' })).not.toBeInTheDocument()
     nowSpy.mockRestore()
   })
 

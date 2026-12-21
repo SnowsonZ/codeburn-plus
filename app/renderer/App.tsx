@@ -212,7 +212,7 @@ export function selectedReportMemoKeys(
   if (section === 'models') return [reportMemoKey('models', period, provider, range, 'false', undefined, deviceAccountScope)]
   if (section === 'compare') return [reportMemoKey('comparemodels', period, provider, range, '', undefined, deviceAccountScope)]
   if (section === 'plans') return [
-    `quota-agy-usage-v1|${[...disabledProviders].sort().join(',')}`,
+    `quota-agy-usage-v2|${[...disabledProviders].sort().join(',')}`,
     reportMemoKey('plans', period, 'all', null, '', undefined, deviceAccountScope),
   ]
   return []

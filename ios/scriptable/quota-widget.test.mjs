@@ -150,9 +150,7 @@ test('account rows keep every window in one sorted row with self-describing badg
   assert.equal(badgeLabel(short), '5h')
   assert.equal(badgeLabel(week), '周')
   assert.equal(badgeLabel(month), '月')
-  const unavailable = accountRows({ id: 'none', windows: [] })
-  assert.equal(unavailable.length, 1)
-  assert.equal(unavailable[0].message, '额度暂不可用')
+  assert.equal(accountRows({ id: 'none', windows: [] }).length, 0)
 })
 
 test('quota cards use adaptive self-labeled rows instead of fixed 5h/week columns', () => {
@@ -384,7 +382,7 @@ test('Scriptable keeps the snapshot-selected bucket, numerical value and bar aft
   const barValues = []
   const stack = { setPadding() {}, addSpacer() {} }
   const render = runInNewContext('(() => {'
-    + script.slice(script.indexOf('function quotaExpired('), script.indexOf('function rule('))
+    + script.slice(script.indexOf('function quotaExpired('), script.indexOf('function quotaRows('))
     + script.slice(script.indexOf('function smallQuota('), script.indexOf('function todayPanel('))
     + '; return { quotaCell, smallQuota } })()', {
     slot: () => stack, horizontal: () => stack, identity() {}, bar: (_s, _w, _h, value) => barValues.push(value),
@@ -393,13 +391,18 @@ test('Scriptable keeps the snapshot-selected bucket, numerical value and bar aft
     Font: { mediumSystemFont() {}, semiboldMonospacedSystemFont() {}, semiboldSystemFont() {} },
   })
   render.smallQuota(stack, quota, before, 120)
-  assert.deepEqual(output, ['5 小时', '0%', '额度暂不可用'])
+  assert.deepEqual(output, ['5 小时', '0%'])
   assert.deepEqual(barValues, [0])
   output.length = 0
   barValues.length = 0
   render.smallQuota(stack, quota, after, 120)
-  assert.deepEqual(output, ['5 小时', '已过期', '0%', '额度暂不可用'])
+  assert.deepEqual(output, ['5 小时', '已过期', '0%'])
   assert.deepEqual(barValues, [0])
+  output.length = 0
+  barValues.length = 0
+  render.smallQuota(stack, { updatedAt: quota.updatedAt, agents: [{ id: 'no-data', windows: [] }] }, after, 120)
+  assert.deepEqual(output, ['未订阅套餐'])
+  assert.deepEqual(barValues, [])
   output.length = 0
   barValues.length = 0
   render.quotaCell(stack, 100, 16, 11, { ...exhausted, percent: 0.4 }, after)
@@ -468,6 +471,8 @@ test('v2 snapshots pass validation and loadData appends device/account query par
     FileManager: { local: () => disk }, Request,
   })
   assert.equal(api.isCompleteSnapshot(v2), true)
+  assert.equal(api.isCompleteSnapshot({ ...v2, quota: { ...v2.quota, agents: [], entries: [] } }), true)
+  assert.equal(api.isCompleteSnapshot({ ...v2, quota: { ...v2.quota, agents: [{ id: 'zcode', windows: [] }], entries: [] } }), false)
   const result = await api.loadData('today')
   assert.equal(urls[0], 'https://hub.example.test/codeburn-snapshot?v=2&device=dev-mbp&account=acc-work')
   assert.equal(result.filterBadge, 'MacBook Pro · Work')

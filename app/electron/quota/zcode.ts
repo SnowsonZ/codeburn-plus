@@ -256,6 +256,14 @@ export function decodeZcodeUsage(body: unknown): ZcodeDecoded {
   }
 }
 
+function bigModelBusinessRejection(body: unknown): boolean {
+  if (!body || typeof body !== 'object') return false
+  const root = body as Record<string, unknown>
+  if (root.success !== false) return false
+  const code = num(root.code)
+  return code !== 429 && !(code !== null && code >= 500 && code < 600)
+}
+
 export type ZcodeResult = { quota: QuotaProvider; retryAfterSeconds?: number; accountId?: string }
 
 export async function fetchZcodeQuota(options: Partial<ZcodeDeps> & {
@@ -298,8 +306,15 @@ export async function fetchZcodeQuota(options: Partial<ZcodeDeps> & {
     const parseFooter = isBigModel ? ['BigModel returned no recognized Coding Plan quota windows.'] : PARSE_FOOTER
     if (!response.ok) return { quota: empty('transientFailure', parseFooter) }
     // Never log the body - it carries account data.
-    const decoded = decodeZcodeUsage(await response.json())
+    const body = await response.json()
+    const decoded = decodeZcodeUsage(body)
     if (decoded === 'rejected') return { quota: empty('terminalFailure', rejectedFooter) }
+    // BigModel reports expired/invalid Coding Plan keys as HTTP 200 with a
+    // business error (`success: false`, e.g. code 1001). Only genuine upstream
+    // failures stay retryable; other business rejections mean unsubscribed.
+    if (!decoded && isBigModel && bigModelBusinessRejection(body)) {
+      return { quota: empty('terminalFailure', rejectedFooter) }
+    }
     if (decoded && isBigModel) decoded.footerLines = [BIGMODEL_SOURCE]
     return {
       quota: decoded ?? empty('transientFailure', parseFooter),

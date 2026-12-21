@@ -185,36 +185,33 @@ export function makeWidgetUsage(reports: readonly unknown[], now: Date): WidgetU
 }
 
 export function makeWidgetQuota(rows: readonly QuotaProvider[], now: Date, previous?: WidgetQuota | null): WidgetQuota {
-  const base: Agent[] = rows.some(row => row.provider === 'antigravity' && row.source === 'antigravity-cli'
-    && row.connection === 'connected' && !row.rateLimited)
-    ? [...WIDGET_AGENTS].filter(id => id !== 'opencode')
-    : [...WIDGET_QUOTA_AGENTS]
-  const ids: Agent[] = rows.some(row => row.provider === 'opencode') ? [...base, 'opencode'] : base
-  return {
-    updatedAt: now.toISOString(),
-    agents: ids.map(id => {
-      const row = rows.find(entry => entry.provider === id)
-      const retrying = row?.connection === 'transientFailure' || row?.connection === 'stale'
-      const reported = row && (row.connection === 'connected' || retrying)
-        ? [row.primary, ...row.details].filter((window): window is QuotaWindow => Boolean(window))
-        : []
-      const last = Array.isArray(previous?.agents) ? previous.agents.find(agent => agent?.id === id)?.windows : undefined
-      // After an app restart, the provider service may have no retained copy.
-      // Reuse the widget's last snapshot only for a temporary failure.
-      const source = retrying && reported.length === 0 && Array.isArray(last) ? last : reported
-      const valid = source.filter(window => window && typeof window.label === 'string'
-        && Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1)
-      const unique = new Map(valid.map(window => [window.label, window]))
-      const windows = [...unique.values()]
-        .slice(0, maxQuotaWindows(id))
-        .map(window => ({
-          label: window.label.slice(0, 120),
-          percent: window.percent,
-          resetsAt: typeof window.resetsAt === 'string' ? window.resetsAt : null,
-        }))
-      return retrying && (windows.length > 0 || (row && WIDGET_KEYCHAIN_PENDING in row)) ? { id, windows, stale: true } : { id, windows }
-    }),
-  }
+  const agents = WIDGET_AGENTS.map(id => {
+    const row = rows.find(entry => entry.provider === id)
+    if (id === 'antigravity' && row && row.source !== 'antigravity-cli') return null
+    const retrying = row?.connection === 'transientFailure' || row?.connection === 'stale'
+    const reported = row && (row.connection === 'connected' || retrying)
+      ? [row.primary, ...row.details].filter((window): window is QuotaWindow => Boolean(window))
+      : []
+    const last = Array.isArray(previous?.agents) ? previous.agents.find(agent => agent?.id === id)?.windows : undefined
+    // After an app restart, the provider service may have no retained copy.
+    // Reuse the widget's last snapshot only for a temporary failure.
+    const source = retrying && reported.length === 0 && Array.isArray(last) ? last : reported
+    const valid = source.filter(window => window && typeof window.label === 'string'
+      && Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1)
+    const unique = new Map(valid.map(window => [window.label, window]))
+    const windows = [...unique.values()]
+      .slice(0, maxQuotaWindows(id))
+      .map(window => ({
+        label: window.label.slice(0, 120),
+        percent: window.percent,
+        resetsAt: typeof window.resetsAt === 'string' ? window.resetsAt : null,
+      }))
+    // Expired, disconnected, or never-populated plans are treated as
+    // unsubscribed: omit the agent instead of publishing an unavailable row.
+    if (windows.length === 0) return null
+    return retrying ? { id, windows, stale: true as const } : { id, windows }
+  }).filter((agent): agent is NonNullable<typeof agent> => agent !== null)
+  return { updatedAt: now.toISOString(), agents }
 }
 
 function dedupeQuotaEntries(entries: WidgetQuotaEntry[]): WidgetQuotaEntry[] {
@@ -472,11 +469,12 @@ export function buildWidgetSnapshotV2(params: {
   now: Date
   localDevice?: { id: string; name: string }
   mirrorOverlay?: MirrorOverlay
+  previousQuota?: WidgetQuota | null
   diagnostic?: WidgetDiagnostic
 }): WidgetSnapshotV2 | null {
   const { reports, quotaRows, now, diagnostic } = params
   const localUsage = makeWidgetUsage(reports, now)
-  const localQuota = completeQuota(quotaRows, now, diagnostic)
+  const localQuota = completeQuota(quotaRows, now, diagnostic, params.previousQuota)
   if (!localUsage || !localQuota || localUsage.days.some(value => value.tokens === null)) return null
 
   const updatedAt = now.toISOString()
@@ -616,18 +614,12 @@ export function buildWidgetSnapshotV2(params: {
     }
   }
 
-  // Keep legacy `quota.agents` aligned with deduped entries (preserving required order)
-  const hasOpenCode = entries.some(e => e.agent === 'opencode') || localQuota.agents.some(a => a.id === 'opencode')
-  const quotaAgentIds: readonly Agent[] = entries.some(e => e.agent === 'antigravity')
-    ? WIDGET_AGENTS
-    : hasOpenCode ? [...WIDGET_QUOTA_AGENTS, 'opencode'] : WIDGET_QUOTA_AGENTS
+  // Keep legacy `quota.agents` aligned with active deduped entries. Expired or
+  // unsubscribed providers have no entries and are omitted from the snapshot.
+  const activeQuotaIds = new Set(entries.map(entry => entry.agent))
+  const quotaAgentIds = WIDGET_AGENTS.filter(id => activeQuotaIds.has(id))
   const quotaAgents = quotaAgentIds.map(id => {
-    const matching = entries.filter(e => e.agent === id)
-    if (matching.length === 0) {
-      const fallback = localQuota.agents.find(a => a.id === id)
-      return fallback ?? { id, windows: [] as QuotaWindow[] }
-    }
-    const primary = matching[0]!
+    const primary = entries.find(entry => entry.agent === id)!
     return primary.stale ? { id, windows: primary.windows, stale: true as const } : { id, windows: primary.windows }
   })
 
@@ -654,13 +646,19 @@ export function buildWidgetSnapshotV2(params: {
 function invalidQuotaRow(row: QuotaProvider, diagnostic?: WidgetDiagnostic): boolean {
   const id = row.provider as Agent
   if (WIDGET_KEYCHAIN_PENDING in row && id === 'zcode' && row.connection === 'stale' && row.primary === null && Array.isArray(row.details) && row.details.length === 0) return false
-  if ((id === 'antigravity') !== (row.source === 'antigravity-cli') || row.connection !== 'connected' || row.rateLimited) {
-    const result = row.rateLimited ? 'backoff' : row.connection === 'disconnected' ? 'disconnected' : 'not_fresh'
-    reportWidgetDiagnostic(diagnostic, { stage: 'quota', result, provider: id })
+  if ((id === 'antigravity') !== (row.source === 'antigravity-cli')) {
+    reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'not_fresh', provider: id })
     return true
   }
   if (!Array.isArray(row.details)) {
     reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_windows', provider: id })
+    return true
+  }
+  // An unavailable provider keeps its account row with an empty window list;
+  // other providers and local usage can still be published in this round.
+  if (row.connection !== 'connected' && row.primary === null && row.details.length === 0) return false
+  if (row.connection === 'connected' && row.rateLimited) {
+    reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'backoff', provider: id })
     return true
   }
   const windows = row.primary === null ? row.details : [row.primary, ...row.details]
@@ -694,7 +692,7 @@ function invalidQuotaRow(row: QuotaProvider, diagnostic?: WidgetDiagnostic): boo
   return true
 }
 
-function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: WidgetDiagnostic): WidgetQuota | null {
+function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: WidgetDiagnostic, previous?: WidgetQuota | null): WidgetQuota | null {
   const required = rows.filter(row => row?.provider !== 'antigravity' && row?.provider !== 'opencode')
   if (WIDGET_QUOTA_AGENTS.some(id => required.filter(row => row?.provider === id).length < 1)) {
     reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_providers' })
@@ -711,7 +709,7 @@ function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: W
     if (row.provider === 'opencode' && row.connection === 'disconnected' && row.primary === null && row.details.length === 0) return true
     return !invalidQuotaRow(row, diagnostic)
   })
-  return makeWidgetQuota([...required, ...validOptional], now)
+  return makeWidgetQuota([...required, ...validOptional], now, previous)
 }
 
 function recordedTime(value: unknown): number {
@@ -771,6 +769,7 @@ export function startWidgetSnapshots(home: string, readUsage: UsageReader, readQ
       const day = dayKey(startedAt)
       const zone = timeZone()
       const windowDaySet = new Set(weekDays(startedAt))
+      let previousQuota: WidgetQuota | null = null
 
       const [reports, quotaRows, previousTime, mirrorOverlay] = await Promise.race([
         Promise.all([
@@ -809,8 +808,13 @@ export function startWidgetSnapshots(home: string, readUsage: UsageReader, readQ
             if (!completeQuota(rows, startedAt, signal.aborted ? undefined : diagnostic)) throw new Error('Incomplete widget quota')
             return rows
           }),
-          readSecureFile(file, MAX_SNAPSHOT_BYTES).then(text => text ? recordedTime(JSON.parse(text)) : 0)
-            .catch(() => 0),
+          readSecureFile(file, MAX_SNAPSHOT_BYTES).then(text => {
+            if (!text) return 0
+            const parsed = JSON.parse(text)
+            const quota = object(parsed)?.quota
+            previousQuota = quota && typeof quota === 'object' ? quota as WidgetQuota : null
+            return recordedTime(parsed)
+          }).catch(() => { previousQuota = null; return 0 }),
           readMirrorOverlay(mirrorsDir, windowDaySet, startedAt.toISOString(), day, zone, readUsage, signal),
         ] as const),
         cancel,
@@ -836,6 +840,7 @@ export function startWidgetSnapshots(home: string, readUsage: UsageReader, readQ
         quotaRows,
         now: commitAt,
         mirrorOverlay,
+        previousQuota,
         diagnostic,
       })
       if (!snapshot) return

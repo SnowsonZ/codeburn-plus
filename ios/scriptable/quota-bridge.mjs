@@ -56,17 +56,18 @@ function hasEachAgent(rows, ids) {
   return rows.length === ids.length && ids.every(id => rows.filter(row => row?.id === id).length === 1)
 }
 
-function quotaAgentOrder(rows) {
+function quotaAgentOrder(rows, version = 1) {
   if (!Array.isArray(rows)) return null
   const present = rows.map(row => row?.id)
-  if (!present.includes('codex') || !present.includes('zcode') ||
-      new Set(present).size !== present.length || !present.every(id => agentIds.includes(id))) return null
+  if (new Set(present).size !== present.length || !present.every(id => agentIds.includes(id))) return null
+  // v1 had no entries array, so it still carries both required legacy agents.
+  if (version === 1 && (!present.includes('codex') || !present.includes('zcode'))) return null
   return agentIds.filter(id => present.includes(id))
 }
 
 function quotaFields(quota, version = 1) {
   if (!isDate(quota?.updatedAt) || !Array.isArray(quota.agents)) return null
-  const ids = quotaAgentOrder(quota.agents)
+  const ids = quotaAgentOrder(quota.agents, version)
   if (!ids) return null
   const agents = ids.map(id => {
     const row = quota.agents.find(entry => entry.id === id)
@@ -75,7 +76,7 @@ function quotaFields(quota, version = 1) {
       stale: row?.stale === true,
       windows: sanitizeWindows(row.windows, id),
     }
-  })
+  }).filter(row => row.windows.length > 0)
   const out = { version, updatedAt: isoDate(quota.updatedAt), agents }
   if (version === 2 && Array.isArray(quota.entries)) {
     out.entries = quota.entries
@@ -92,6 +93,7 @@ function quotaFields(quota, version = 1) {
         ...(typeof entry.planLabel === 'string' ? { planLabel: entry.planLabel } : {}),
         windows: sanitizeWindows(entry.windows, entry.agent),
       }))
+      .filter(entry => entry.windows.length > 0)
   }
   return out
 }
@@ -214,11 +216,8 @@ export function filterSnapshot(snapshot, deviceParam, accountParam) {
   )
   const quotaAgents = []
   for (const id of agentIds) {
-    const group = entries.filter(e => e.agent === id)
-    if (!group.length) {
-      if (id !== 'antigravity') quotaAgents.push({ id, stale: false, windows: [] })
-      continue
-    }
+    const group = entries.filter(e => e.agent === id && Array.isArray(e.windows) && e.windows.length > 0)
+    if (!group.length) continue
     const chosen = group[0]
     quotaAgents.push({ id, stale: chosen.stale === true, windows: chosen.windows })
   }

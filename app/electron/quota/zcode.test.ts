@@ -247,4 +247,28 @@ describe('BigModel personal Coding Plan', () => {
       connection: 'terminalFailure', footerLines: ['BigModel rejected the Coding Plan API key.'],
     })
   })
+
+  it('treats BigModel business rejections such as code 1001 as an expired or invalid plan', async () => {
+    for (const code of [1001, 1002, 1003]) {
+      const result = await fetchZcodeQuota({
+        ...deps({ '000003.log': journalEntry(STORAGE_KEY, TOKEN) }),
+        fetch: vi.fn(async () => okJson({ code, msg: 'authentication failed', success: false })),
+        readBigModelApiKey: async () => apiKey,
+      })
+      expect(result.quota).toMatchObject({
+        connection: 'terminalFailure', footerLines: ['BigModel rejected the Coding Plan API key.'],
+      })
+    }
+  })
+
+  it('keeps BigModel server-side and rate-limit business errors retryable', async () => {
+    for (const code of [429, 500, 503]) {
+      const result = await fetchZcodeQuota({
+        ...deps({ '000003.log': journalEntry(STORAGE_KEY, TOKEN) }),
+        fetch: vi.fn(async () => okJson({ code, msg: 'busy', success: false })),
+        readBigModelApiKey: async () => apiKey,
+      })
+      expect(result.quota.connection).toBe('transientFailure')
+    }
+  })
 })

@@ -64,9 +64,9 @@ describe('desktop widget quota snapshot', () => {
       provider: 'antigravity', connection: 'connected', primary: windows[0]!,
       details: windows, planLabel: null, footerLines: [],
     }
-    expect(makeWidgetQuota([row], now).agents.map(agent => agent.id)).toEqual(WIDGET_QUOTA_AGENTS)
-    expect(makeWidgetQuota([{ ...row, source: 'antigravity-cli' }], now).agents[2])
-      .toEqual({ id: 'antigravity', windows })
+    expect(makeWidgetQuota([row], now).agents).toEqual([])
+    expect(makeWidgetQuota([{ ...row, source: 'antigravity-cli' }], now).agents)
+      .toEqual([{ id: 'antigravity', windows }])
   })
 
   it('emits OpenCode Go 5-hour, weekly and monthly windows with the optional agent row', () => {
@@ -80,8 +80,7 @@ describe('desktop widget quota snapshot', () => {
       details: windows, planLabel: 'Go', footerLines: [], accountId: 'opencode-aaaaaaaaaaaa',
     }
     const quota = makeWidgetQuota([row], now)
-    expect(quota.agents.map(agent => agent.id)).toEqual(['codex', 'zcode', 'opencode'])
-    expect(quota.agents[2]).toEqual({ id: 'opencode', windows: [windows[1], windows[0], windows[2]] })
+    expect(quota.agents).toEqual([{ id: 'opencode', windows: [windows[1], windows[0], windows[2]] }])
   })
 
   it('keeps the last known Codex quota across temporary failures and clears it on disconnect', () => {
@@ -97,8 +96,8 @@ describe('desktop widget quota snapshot', () => {
     const second = makeWidgetQuota([retrying], new Date(now.getTime() + 120_000), first)
     expect(first.agents[0]).toEqual({ id: 'codex', windows: [weekly], stale: true })
     expect(second.agents[0]).toEqual(first.agents[0])
-    expect(makeWidgetQuota([{ ...empty, connection: 'disconnected' }], now, second).agents[0])
-      .toEqual({ id: 'codex', windows: [] })
+    expect(makeWidgetQuota([{ ...empty, connection: 'disconnected' }], now, second).agents).toEqual([])
+    expect(makeWidgetQuota([{ ...empty, connection: 'terminalFailure' }], now, second).agents).toEqual([])
     expect(makeWidgetQuota([codex], now, second).agents[0])
       .toEqual({ id: 'codex', windows: [weekly] })
   })
@@ -112,9 +111,7 @@ describe('desktop widget quota snapshot', () => {
       { provider: 'claude', connection: 'connected', primary: weekly, details: [weekly] },
     ] as QuotaProvider[]
     const snapshot = makeWidgetQuota(rows, now)
-    expect(snapshot.agents.map(row => row.id)).toEqual(WIDGET_QUOTA_AGENTS)
-    expect(snapshot.agents[1]).toEqual({ id: 'zcode', windows: [weekly, session] })
-    expect(snapshot.agents[0]?.windows).toEqual([])
+    expect(snapshot.agents).toEqual([{ id: 'zcode', windows: [weekly, session] }])
   })
 })
 
@@ -170,9 +167,77 @@ it('commits new complete usage while a native key read is awaiting authorization
       const snapshot = JSON.parse(await readFile(destination, 'utf8'))
       expect(snapshot.usage.records.find((r: { agent: string }) => r.agent === 'zcode')).toMatchObject({ accountId: 'unattributed', tokens: 520 })
       expect(snapshot.quota.entries.map((r: { agent: string }) => r.agent)).toEqual(['codex'])
-      expect(snapshot.quota.agents.find((r: { id: string }) => r.id === 'zcode')).toEqual({ id: 'zcode', windows: [], stale: true })
+      expect(snapshot.quota.agents.find((r: { id: string }) => r.id === 'zcode')).toBeUndefined()
     })
   } finally { stop(); await rm(home, { recursive: true, force: true }) }
+})
+
+it('publishes fresh usage and other quotas when a required provider is unavailable', async () => {
+  const { writeFile } = await import('node:fs/promises')
+  const weekly = { label: 'Weekly', percent: 0.3, resetsAt: null }
+  const previousSnapshot = JSON.stringify({
+    version: 2,
+    updatedAt: '2020-01-01T00:00:00.000Z',
+    quota: { updatedAt: '2020-01-01T00:00:00.000Z', agents: [
+      { id: 'codex', windows: [weekly] },
+      { id: 'zcode', windows: [weekly] },
+    ] },
+  })
+  for (const [connection, expected] of [
+    ['transientFailure', { id: 'zcode', windows: [weekly], stale: true }],
+    ['terminalFailure', undefined],
+  ] as const) {
+    const home = await mkdtemp(path.join(os.tmpdir(), 'codeburn-widget-provider-failure-'))
+    const destination = path.join(home, 'Library', 'Containers', WIDGET_EXTENSION_ID, 'Data', 'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
+    await mkdir(path.dirname(destination), { recursive: true })
+    await writeFile(destination, previousSnapshot, { mode: 0o600 })
+    const clock = new Date('2026-11-20T12:00:00.000Z')
+    const readUsage = vi.fn(async () => report(usage('2026-11-20')))
+    const readQuota = vi.fn(async () => [
+      { provider: 'codex', connection: 'connected', primary: { label: 'Weekly', percent: 0.1, resetsAt: null }, details: [], planLabel: null, footerLines: [] },
+      { provider: 'zcode', connection, primary: null, details: [], planLabel: null, footerLines: [] },
+    ] as QuotaProvider[])
+    const stop = startWidgetSnapshots(home, readUsage, readQuota, { now: () => clock })
+    try {
+      await vi.waitFor(async () => {
+        const snapshot = JSON.parse(await readFile(destination, 'utf8'))
+        expect(snapshot.updatedAt).toBe(clock.toISOString())
+        expect(snapshot.usage.agents.find((agent: { id: string }) => agent.id === 'zcode')?.tokens).toBe(520)
+        expect(snapshot.quota.agents.find((agent: { id: string }) => agent.id === 'codex')).toEqual({
+          id: 'codex', windows: [{ label: 'Weekly', percent: 0.1, resetsAt: null }],
+        })
+        expect(snapshot.quota.agents.find((agent: { id: string }) => agent.id === 'zcode')).toEqual(expected)
+      })
+    } finally {
+      stop()
+      await rm(home, { recursive: true, force: true })
+    }
+  }
+})
+
+it('publishes fresh usage with no plan rows when every subscription is expired or disconnected', async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'codeburn-widget-no-plans-'))
+  const destination = path.join(home, 'Library', 'Containers', WIDGET_EXTENSION_ID, 'Data', 'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
+  await mkdir(path.dirname(destination), { recursive: true })
+  const clock = new Date('2026-11-20T12:00:00.000Z')
+  const readUsage = vi.fn(async () => report(usage('2026-11-20')))
+  const readQuota = vi.fn(async () => [
+    { provider: 'codex', connection: 'terminalFailure', primary: null, details: [], planLabel: null, footerLines: [] },
+    { provider: 'zcode', connection: 'disconnected', primary: null, details: [], planLabel: null, footerLines: [] },
+  ] as QuotaProvider[])
+  const stop = startWidgetSnapshots(home, readUsage, readQuota, { now: () => clock })
+  try {
+    await vi.waitFor(async () => {
+      const snapshot = JSON.parse(await readFile(destination, 'utf8'))
+      expect(snapshot.updatedAt).toBe(clock.toISOString())
+      expect(snapshot.usage.agents.find((agent: { id: string }) => agent.id === 'zcode')?.tokens).toBe(520)
+      expect(snapshot.quota.agents).toEqual([])
+      expect(snapshot.quota.entries).toEqual([])
+    })
+  } finally {
+    stop()
+    await rm(home, { recursive: true, force: true })
+  }
 })
 
 it('retries an incomplete usage scan within the same round without overlapping status scans', async () => {

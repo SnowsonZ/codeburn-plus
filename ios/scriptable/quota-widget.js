@@ -208,13 +208,13 @@ function windowPeriodRank(window) {
 }
 
 function accountRows(agent) {
-  if (!agent.windows.length) return [{ ...agent, message: '额度暂不可用' }]
+  if (!Array.isArray(agent.windows) || !agent.windows.length) return []
   const windows = [...agent.windows].sort((a, b) => windowPeriodRank(a) - windowPeriodRank(b))
   return [{ ...agent, windows }]
 }
 
 function gravityRows(agent) {
-  if (!agent.windows.length) return [{ ...agent, message: '额度暂不可用' }]
+  if (!Array.isArray(agent.windows) || !agent.windows.length) return []
   const groups = new Map()
   const order = []
   for (const window of agent.windows) {
@@ -350,27 +350,33 @@ function rule(parent, width) {
 }
 
 function expandedQuotaAgents(quota) {
-  if (!Array.isArray(quota?.entries) || !quota.entries.length) return quota.agents
-  const nonAgy = quota.entries.filter(entry => entry.agent !== 'antigravity')
-  const counts = new Map()
-  for (const entry of nonAgy) counts.set(entry.agent, (counts.get(entry.agent) ?? 0) + 1)
-  const hasMulti = [...counts.values()].some(count => count > 1)
-  if (!hasMulti) return quota.agents
-  const rows = nonAgy.map(entry => ({
-    id: entry.agent,
-    stale: entry.stale === true,
-    accountLabel: entry.accountLabel,
-    windows: entry.windows,
-  }))
-  const agy = quota.agents.find(agent => agent.id === 'antigravity')
-  if (agy) rows.push(agy)
-  return rows
+  let source = Array.isArray(quota?.agents) ? quota.agents : []
+  if (Array.isArray(quota?.entries) && quota.entries.length) {
+    const nonAgy = quota.entries.filter(entry => entry.agent !== 'antigravity')
+    const counts = new Map()
+    for (const entry of nonAgy) counts.set(entry.agent, (counts.get(entry.agent) ?? 0) + 1)
+    const hasMulti = [...counts.values()].some(count => count > 1)
+    if (hasMulti) {
+      source = nonAgy.map(entry => ({
+        id: entry.agent,
+        stale: entry.stale === true,
+        accountLabel: entry.accountLabel,
+        windows: entry.windows,
+      }))
+      const agy = quota.agents.find(agent => agent.id === 'antigravity')
+      if (agy) source.push(agy)
+    }
+  }
+  return source.filter(agent => Array.isArray(agent?.windows) && agent.windows.length > 0)
 }
 
 function quotaRows(agents, capacity) {
-  const groups = agents.filter(agent => agent.id !== 'antigravity').map(accountRows)
+  const groups = agents.filter(agent => agent.id !== 'antigravity').map(accountRows).filter(group => group.length > 0)
   const antigravity = agents.find(agent => agent.id === 'antigravity')
-  if (antigravity) groups.push(gravityRows(antigravity))
+  if (antigravity) {
+    const gravity = gravityRows(antigravity)
+    if (gravity.length > 0) groups.push(gravity)
+  }
   let extraRows = Math.max(0, capacity - groups.length)
   const rows = groups.slice(0, capacity).flatMap(group => {
     const extras = Math.min(extraRows, group.length - 1)
@@ -387,7 +393,7 @@ function quotaTable(widget, quota, now, width, tableBudget, large) {
   const minPitch = large ? 16 : 10
   const { rows, hidden } = quotaRows(expandedQuotaAgents(quota), Math.floor(tableBudget / minPitch))
   if (!rows.length) {
-    text(widget, '额度暂不可用', Font.mediumSystemFont(10), palette.secondary)
+    text(widget, '未订阅套餐', Font.mediumSystemFont(10), palette.secondary)
     return
   }
   const pitch = Math.floor(tableBudget / rows.length)
@@ -483,10 +489,13 @@ function isCompleteSnapshot(value) {
         rec && validDay(rec.day) && typeof rec.deviceId === 'string' && typeof rec.accountId === 'string' &&
         agentIds.includes(rec.agent) && knownCount(rec.tokens) && knownCount(rec.input) && knownCount(rec.cached) &&
         rec.cached <= rec.input && rec.input <= rec.tokens)) return false
-    if (Array.isArray(quota?.entries) && quota.entries.length > 0) {
-      return quota.entries.every(entry => entry && agentIds.includes(entry.agent) && validWindows(entry.windows, entry.agent))
+    if (Array.isArray(quota?.entries)) {
+      if (!quota.entries.every(entry => entry && agentIds.includes(entry.agent) && validWindows(entry.windows, entry.agent))) return false
+      if (!Array.isArray(quota.agents)) return false
+      const present = quota.agents.map(row => row?.id)
+      if (new Set(present).size !== present.length || !present.every(id => agentIds.includes(id))) return false
+      return quota.agents.every(row => validWindows(row.windows, row.id))
     }
-    if (Array.isArray(quota?.entries)) return Array.isArray(quota.agents)
   }
   const present = Array.isArray(quota?.agents) ? quota.agents.map(row => row?.id) : []
   const quotaIds = present.includes('codex') && present.includes('zcode') &&
@@ -773,16 +782,22 @@ function updatedTime(raw, now) {
 }
 
 function smallQuota(widget, quota, now, width) {
-  for (const agent of quota.agents) {
+  const agents = expandedQuotaAgents(quota)
+  if (!agents.length) {
+    widget.addSpacer()
+    const row = horizontal(widget)
+    slot(row, 0, 0)
+    text(row, '未订阅套餐', Font.mediumSystemFont(9), palette.secondary)
+    widget.addSpacer()
+    return
+  }
+  for (const agent of agents) {
     widget.addSpacer()
     const row = horizontal(widget)
     const window = compactQuotaWindow(agent, quota.updatedAt)
+    if (!window) continue
     identity(row, agent, 14)
     row.addSpacer()
-    if (!window) {
-      text(row, '额度暂不可用', Font.mediumSystemFont(9), palette.secondary)
-      continue
-    }
     const expired = quotaExpired(window, now)
     const bucket = window.label.toLowerCase()
     if (bucket.includes('week')) text(row, '每周', Font.mediumSystemFont(8), palette.secondary)

@@ -48,6 +48,9 @@ export function createWidgetQuotaReader(options: Partial<Options> = {}): (signal
   const blockedUntil = new Map<Provider, number>()
   let keyPending = false
   const pendingQuota = (): PendingWidgetQuota => ({ provider: 'zcode', connection: 'stale', primary: null, details: [], planLabel: null, footerLines: [], [WIDGET_KEYCHAIN_PENDING]: true })
+  const unavailableQuota = (id: Provider, connection: QuotaProvider['connection'] = 'transientFailure', rateLimited = false): QuotaProvider => ({
+    provider: id, connection, primary: null, details: [], planLabel: null, footerLines: [], ...(rateLimited ? { rateLimited: true } : {}),
+  })
   const readKey = async () => {
     keyPending = true
     try { return await (options.readKey ?? readBigModelApiKey)() } finally { keyPending = false }
@@ -76,7 +79,9 @@ export function createWidgetQuotaReader(options: Partial<Options> = {}): (signal
           if (id === 'zcode' && pending && keyPending) return pendingQuota()
           if (pending || (blockedUntil.get(id) ?? 0) > now() || until > now()) {
             reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: pending ? 'in_flight' : 'backoff', provider: id })
-            throw new Error('Widget quota provider not ready')
+            // One unavailable provider must not prevent fresh usage and the
+            // other quotas from being written to the widget snapshot.
+            return unavailableQuota(id)
           }
           inFlight.add(id)
           let deferred = false
@@ -102,20 +107,24 @@ export function createWidgetQuotaReader(options: Partial<Options> = {}): (signal
               }
             } catch (error) {
               if (!signal.aborted) reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'failed', provider: id })
-              throw error
+              if (signal.aborted) throw error
+              return unavailableQuota(id)
             }
             const { quota, retryAfterSeconds } = result
             signal.throwIfAborted()
             if (typeof retryAfterSeconds === 'number' && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
               blockedUntil.set(id, now() + retryAfterSeconds * 1000)
               reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'backoff', provider: id })
-              throw new Error('Widget quota rate limited')
+              return unavailableQuota(id, 'transientFailure', true)
             }
             if (quota.provider !== id || quota.source === 'antigravity-cli' || quota.connection !== 'connected' || quota.rateLimited) {
               const result = quota.provider !== id || quota.source === 'antigravity-cli' ? 'not_fresh'
                 : quota.rateLimited ? 'backoff' : quota.connection === 'disconnected' ? 'disconnected' : 'not_fresh'
               reportWidgetDiagnostic(diagnostic, { stage: 'quota', result, provider: id })
-              throw new Error('Widget quota not fresh')
+              if (quota.provider !== id || quota.source === 'antigravity-cli' || quota.rateLimited) {
+                return unavailableQuota(id, 'transientFailure', quota.rateLimited === true)
+              }
+              return quota
             }
             reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'fresh', provider: id })
             return quota

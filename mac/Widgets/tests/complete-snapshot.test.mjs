@@ -49,6 +49,9 @@ struct SnapshotValidationTest {
         let unavailable = try decode(["version": 2, "updatedAt": timestamp, "usage": usage, "quota": unavailableQuota])
         precondition(unavailable.isComplete)
         precondition(unavailable.quota?.agents.first(where: { $0.id == .zcode })?.preferredWindow(atCommit: parseDate(timestamp)!) == nil)
+        let noPlans = try decode(["version": 2, "updatedAt": timestamp, "usage": usage,
+            "quota": ["updatedAt": timestamp, "agents": [], "entries": []]])
+        precondition(noPlans.isComplete)
         precondition(full.updatedAt == full.quota?.updatedAt && full.updatedAt == full.usage?.updatedAt)
         let resetWindows: [[String: Any]] = [
             ["label": "Gemini Models · Test bucket · 5h", "percent": 0.25, "resetsAt": NSNull()],

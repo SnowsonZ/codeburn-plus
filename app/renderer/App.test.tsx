@@ -560,7 +560,7 @@ describe('App shortcuts', () => {
     expect(selectedReportMemoKeys('compare', 'week', 'claude', null, 'overview-key'))
       .toEqual(['comparemodels|week|claude|-||'])
     expect(selectedReportMemoKeys('plans', 'week', 'claude', null, 'overview-key', new Set(['kimi', 'codex'])))
-      .toEqual(['quota-agy-usage-v1|codex,kimi', 'plans|week|all|-||'])
+      .toEqual(['quota-agy-usage-v2|codex,kimi', 'plans|week|all|-||'])
   })
 
   it('uses readable hour and day units for restored report freshness', () => {
@@ -676,7 +676,7 @@ describe('App shortcuts', () => {
     expect(await screen.findByText('Need at least two models with usage in this range to compare.')).toBeInTheDocument()
 
     fireEvent.keyDown(document, { key: '8', ...chord })
-    expect(await screen.findByText('Not connected. Log in with the Claude CLI.')).toBeInTheDocument()
+    expect(await screen.findByText('No quota providers available.')).toBeInTheDocument()
 
     fireEvent.keyDown(document, { key: ',', ...chord })
     expect((await screen.findAllByText('Settings')).length).toBeGreaterThan(0)
@@ -691,7 +691,7 @@ describe('App shortcuts', () => {
     render(<App />)
     expect(await screen.findByText('Most expensive sessions')).toBeInTheDocument()
     fireEvent.keyDown(document, { key: '8', metaKey: true })
-    expect(await screen.findByText('Not connected. Log in with the Claude CLI.')).toBeInTheDocument()
+    expect(await screen.findByText('No quota providers available.')).toBeInTheDocument()
     for (const call of mocks.getQuota.mock.calls) expect(call[0]).toBe(false)
     mocks.getQuota.mockClear()
     fireEvent.keyDown(document, { key: 'r', metaKey: true })
@@ -741,7 +741,7 @@ describe('App shortcuts', () => {
       expect(await screen.findByText('Most expensive sessions')).toBeInTheDocument()
       mocks.getQuota.mockClear()
       act(() => send!({ refresh: true, section: 'plans' }))
-      expect(await screen.findByText('Not connected. Log in with the Claude CLI.')).toBeInTheDocument()
+      expect(await screen.findByText('No quota providers available.')).toBeInTheDocument()
       await waitFor(() => expect(mocks.getQuota).toHaveBeenCalledWith(true, expect.any(Array)))
     } finally {
       delete bridge.onIdeCommand

@@ -735,4 +735,19 @@ describe('usePolled', () => {
       }
     })
   })
+
+  it('persist:false keeps quota memos in memory without writing a durable restart snapshot', async () => {
+    const firstResolvers: Array<(value: string) => void> = []
+    const firstFetcher = vi.fn(() => new Promise<string>(resolve => { firstResolvers.push(resolve) }))
+    const first = renderHook(() => usePolled(firstFetcher, [], { memoKey: 'quota-memory-only', intervalMs: null, persist: false }))
+    await act(async () => { firstResolvers[0]!('live quota') })
+    expect(first.result.current.data).toBe('live quota')
+    expect(Object.keys(localStorage).some(key => key.includes('quota-memory-only'))).toBe(false)
+    first.unmount()
+
+    __resetPolledMemo()
+    const secondFetcher = vi.fn(() => new Promise<string>(() => {}))
+    const second = renderHook(() => usePolled(secondFetcher, [], { memoKey: 'quota-memory-only', intervalMs: null, persist: false }))
+    expect(second.result.current.data).toBeNull()
+  })
 })
