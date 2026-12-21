@@ -540,6 +540,12 @@ describe('cachedCallToApiCall costBasis', () => {
     expect(basis({})).toBe('calculated')
   })
 
+  it('reprices a cached Antigravity zero once its model has a catalog price', () => {
+    const recovered = cachedCallToApiCall(call({ provider: 'antigravity', model: 'gemini-4-argon', costUSD: 0 }))
+    expect(recovered.costUSD).toBeGreaterThan(0)
+    expect(recovered.costBasis).toBe('calculated')
+  })
+
   it('keeps a whole-call estimate when the cost is a recorded fallback or a stand-in price', () => {
     const fallback = cachedCallToApiCall(call({ model: 'acme-unknown-model-9', fallbackCostUSD: 0.02, isEstimated: true }))
     const standIn = cachedCallToApiCall(call({ model: 'kimi-for-coding', timestamp: '2026-10-01T10:00:00.000Z', isEstimated: true }))

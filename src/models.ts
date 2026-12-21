@@ -133,8 +133,10 @@ const MODEL_RATES: Record<string, SnapshotEntry> = {
 }
 
 export function hasReferencePrice(model: string): boolean {
-  return Object.hasOwn(MODEL_RATES, model.toLowerCase()) ||
-    model === 'MODEL_CLAUDE_4_5_SONNET' || model === 'MODEL_CLAUDE_4_5_SONNET_THINKING'
+  if (Object.hasOwn(MODEL_RATES, model.toLowerCase()) ||
+    model === 'MODEL_CLAUDE_4_5_SONNET' || model === 'MODEL_CLAUDE_4_5_SONNET_THINKING') return true
+  const costs = getModelCosts(model)
+  return costs !== null && (costs.inputCostPerToken > 0 || costs.outputCostPerToken > 0)
 }
 
 // Explicit USD/token prices that must override LiteLLM/cache data. Cursor
@@ -851,6 +853,8 @@ const BUILTIN_ALIASES: Record<string, string> = {
   'gemini-3-pro':                   'gemini-3-pro-preview',
   'gemini-3.1-flash-image':         'gemini-3.1-flash-image-preview',
   'gemini-3.1-flash-lite':          'gemini-3.1-flash-lite-preview',
+  // Antigravity reports the Gemini 4 Helium model without LiteLLM's EAP suffix.
+  'gemini-4-helium':                'gemini-4-helium-eap',
   // ZCode reports GLM-5.2/5.3 capitalized; Hermes/Cline use lowercase. The
   // snapshot's bare `glm-5.2`/`glm-5.3` rows carry the LIST rate ($1.4/$4.4);
   // z.ai's own `z-ai/glm-5.2`/`z-ai/glm-5.3` rows are the discounted rate we

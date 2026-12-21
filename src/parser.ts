@@ -5,7 +5,7 @@ import { createHash } from 'crypto'
 import { performance } from 'node:perf_hooks'
 import { basename, dirname, join, resolve, sep } from 'path'
 import { FS_SCAN_CONCURRENCY, mapWithConcurrency, readSessionLines } from './fs-utils.js'
-import { codexCacheWrites, refreshMissingPrices, getPricingGenerationKey, billableOutputTokens, calculateCost, calculateLocalModelSavings, getShortModelName, modelRowKey, pricingModelAt, isProxiedPath, getProxyPathsConfigHash, getModelAliasesConfigHash, getPriceOverridesConfigHash, getLocalModelSavingsConfigHash, recordedCostFallback, getModelRoute, isStandInPricedAt, hasReferencePrice, findUnpricedModels, hasPriceDiscounts } from './models.js'
+import { codexCacheWrites, refreshMissingPrices, getPricingGenerationKey, billableOutputTokens, calculateCost, calculateLocalModelSavings, getShortModelName, modelRowKey, pricingModelAt, isProxiedPath, getProxyPathsConfigHash, getModelAliasesConfigHash, getPriceOverridesConfigHash, getLocalModelSavingsConfigHash, recordedCostFallback, getModelRoute, isStandInPricedAt, findUnpricedModels, hasPriceDiscounts } from './models.js'
 import { resolveSubagentAttribution, sessionIdentity } from './sessions-report.js'
 import { applyCodexSessionNames } from './codex-session-index.js'
 import { applyClaudeIdentities, identityLogPath, observeClaudeIdentities } from './claude-identity.js'
@@ -3126,9 +3126,10 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
   )
   const listCostUSD = priceAt(false)
   const fallbackCostUSD = call.costUSD === undefined ? recordedCostFallback(call.model, listCostUSD, call.fallbackCostUSD) : undefined
-  // A cached Antigravity zero may be our own old calculation. Never replace
-  // a provider invoice, a positive charge or an included subscription call.
-  const recoverZero = call.provider === 'antigravity' && call.costUSD === 0 && call.billing !== 'subscription' && listCostUSD > 0 && hasReferencePrice(call.model)
+  // A cached Antigravity zero may be our own old calculation before a model
+  // gained a price. Never replace a provider invoice, a positive charge or an
+  // included subscription call.
+  const recoverZero = call.provider === 'antigravity' && call.costUSD === 0 && call.billing !== 'subscription' && listCostUSD > 0
   const tokenPriced = (call.costUSD === undefined || recoverZero) && fallbackCostUSD === undefined
   const discounted = tokenPriced && hasPriceDiscounts()
   const costUSD = discounted ? priceAt(true) : listCostUSD

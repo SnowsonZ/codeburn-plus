@@ -919,6 +919,30 @@ describe('Antigravity Gemini 3.5 Flash variants resolve to pricing', () => {
   })
 })
 
+describe('Antigravity Gemini 4 Helium resolves to the EAP price row', () => {
+  it('prices the bare Antigravity id instead of leaving it unpriced', () => {
+    const snap = snapshotPricingState()
+    const pricing = new Map(snap.pricing)
+    const eapCosts = parseLiteLLMEntry({
+      input_cost_per_token: 1.5e-6,
+      output_cost_per_token: 7.5e-6,
+      cache_creation_input_token_cost: 1.875e-6,
+      cache_read_input_token_cost: 0.075e-6,
+    } as never)!
+    pricing.set('gemini-4-helium-eap', eapCosts)
+    restorePricingState({ ...snap, pricing })
+    try {
+      expect(getModelCosts('gemini-4-helium')).toEqual(eapCosts)
+      expect(calculateCost('gemini-4-helium', 1_000_000, 100_000, 0, 10_000_000, 0)).toBeGreaterThan(0)
+      expect(findUnpricedModels([{
+        model: 'gemini-4-helium', calls: 1, cost: 0, tokens: 16_000_000,
+      }])).toEqual([])
+    } finally {
+      restorePricingState(snap)
+    }
+  })
+})
+
 describe('user aliases via setModelAliases', () => {
   it('user alias resolves for getModelCosts', () => {
     setModelAliases({ 'my-internal-model': 'claude-sonnet-4-6' })
