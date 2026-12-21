@@ -9,6 +9,7 @@ import { MenubarCompanion, readDockEnabled, STARTUP_APPS_SETTINGS_URL } from './
 import { MacMenubar, type InstallPhase } from './mac-menubar'
 import { readBigModelApiKey, setBigModelApiKey } from './bigmodel-key'
 import { getQuota, quotaService } from './quota'
+import { ensureAntigravityStatusline } from './quota/antigravity-statusline'
 import { Telemetry } from './telemetry'
 import { autoUpdateSupported, createAutoUpdateChecker, releaseFeedOverride, type AutoUpdateChecker } from './auto-update'
 import { createCompanionUpdater, type CompanionUpdater, type CompanionUpdateStatus } from './companion-update'
@@ -351,6 +352,17 @@ function createWindow(): BrowserWindow {
   return win
 }
 
+function configureAntigravityStatuslineIfNeeded(): void {
+  if (process.platform !== 'darwin' || !app.isPackaged) return
+  void ensureAntigravityStatusline({ home: app.getPath('home') })
+    .then(result => {
+      if (result === 'installed' || result === 'updated') {
+        console.log(`Antigravity statusLine helper: ${result}`)
+      }
+    })
+    .catch(err => console.error('Antigravity statusLine setup failed (continuing without):', err))
+}
+
 function bootstrap(): void {
   process.on('unhandledRejection', reason => {
     console.error('Unhandled promise rejection in main process:', reason)
@@ -402,6 +414,7 @@ function bootstrap(): void {
     })
     app.once('will-quit', () => setSourceChangedListener(undefined))
     startServe(servePidFile)
+    configureAntigravityStatuslineIfNeeded()
     const widget = path.join(process.resourcesPath, '..', 'PlugIns', 'CodeBurnWidgets.appex')
     const diagnostic: WidgetDiagnostic | undefined = process.env.CODEBURN_WIDGET_DIAGNOSTICS === '1' ? widgetDiagnostic : undefined
     const widgetAvailable = process.platform === 'darwin' && app.isPackaged && existsSync(widget)
@@ -578,6 +591,7 @@ function bootstrapBackgroundAgent(): void {
   void app.whenReady().then(() => {
     app.setActivationPolicy('accessory')
     app.dock?.hide()
+    configureAntigravityStatuslineIfNeeded()
     const diagnostic: WidgetDiagnostic | undefined = process.env.CODEBURN_WIDGET_DIAGNOSTICS === '1' ? widgetDiagnostic : undefined
     const widgetAvailable = app.isPackaged && existsSync(path.join(process.resourcesPath, '..', 'PlugIns', 'CodeBurnWidgets.appex'))
     const stop = () => {

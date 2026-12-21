@@ -4,6 +4,7 @@ import path from 'node:path'
 
 import { readBigModelApiKey } from '../bigmodel-key'
 import { fetchAntigravityCliQuota } from './antigravity-cli'
+import { applyAntigravityStatuslinePlan, readAntigravityStatusline } from './antigravity-statusline'
 import { claudeConfigDir, fetchClaudeQuota } from './claude'
 import { fetchCodexQuota } from './codex'
 import { fetchCopilotQuota } from './copilot'
@@ -46,7 +47,12 @@ const defaultDeps: QuotaDeps = {
   codex: fetchCodexQuota,
   gemini: fetchGeminiQuota,
   copilot: fetchCopilotQuota,
-  antigravity: async ({ signal }) => ({ quota: await fetchAntigravityCliQuota(signal, true) }),
+  antigravity: async ({ signal }) => {
+    const quota = await fetchAntigravityCliQuota(signal, true)
+    if (quota.connection !== 'connected') return { quota }
+    const statusline = await readAntigravityStatusline().catch(() => null)
+    return { quota: applyAntigravityStatuslinePlan(quota, statusline) }
+  },
   kimi: fetchKimiQuota,
   opencode: options => fetchOpenCodeQuota({ signal: options.signal }),
   zcode: options => fetchZcodeQuota({

@@ -149,6 +149,23 @@ describe('Plans', () => {
     expect(screen.queryByText('API usage')).not.toBeInTheDocument()
   })
 
+  it('hides a generic account label that duplicates the provider name', async () => {
+    getPlans.mockResolvedValue(baseStatus)
+    getQuota.mockResolvedValue([
+      {
+        provider: 'antigravity', connection: 'connected',
+        primary: { label: 'Weekly', percent: 0.1, resetsAt: null },
+        details: [{ label: 'Weekly', percent: 0.1, resetsAt: null }],
+        planLabel: null, accountLabel: 'Antigravity', footerLines: [],
+      },
+    ])
+
+    render(<Plans period="30days" />)
+
+    expect(await screen.findByText('Antigravity')).toBeInTheDocument()
+    expect(document.querySelector('.account-badge')).toBeNull()
+  })
+
   it('keeps custom budget overage and clamped-track behavior', async () => {
     getPlans.mockResolvedValue({
       ...baseStatus,

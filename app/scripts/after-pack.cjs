@@ -10,7 +10,7 @@
 // same tree is valid for every arch.
 
 const { join } = require('node:path')
-const { cpSync, existsSync, writeFileSync } = require('node:fs')
+const { cpSync, existsSync, mkdirSync, writeFileSync } = require('node:fs')
 
 // A codeburn the menubar can run straight out of the bundle, so a desktop-only install has one
 // even when nothing was recorded for it (#1825). It finds its own bundle, so ~/Applications works.
@@ -24,6 +24,18 @@ function writeMacCliLauncher(cliDir, executableName) {
 }
 
 exports.writeMacCliLauncher = writeMacCliLauncher
+
+// The helper the official Antigravity CLI runs as its custom statusLine command.
+// Packaged with the app so startup can install/refresh it without a repo checkout.
+function stageAntigravityStatuslineHelper(resources) {
+  const source = join(__dirname, '..', '..', 'scripts', 'codeburn-antigravity-statusline.mjs')
+  if (!existsSync(source)) throw new Error(`after-pack: ${source} is missing`)
+  const directory = join(resources, 'antigravity-statusline')
+  mkdirSync(directory, { recursive: true })
+  cpSync(source, join(directory, 'codeburn-statusline.mjs'))
+}
+
+exports.stageAntigravityStatuslineHelper = stageAntigravityStatuslineHelper
 
 exports.default = async function afterPack(context) {
   const { appOutDir, electronPlatformName, packager } = context
@@ -39,6 +51,8 @@ exports.default = async function afterPack(context) {
   const dest = join(resources, 'cli')
 
   cpSync(src, dest, { recursive: true, dereference: true })
+  stageAntigravityStatuslineHelper(resources)
   if (electronPlatformName === 'darwin') writeMacCliLauncher(dest, packager.appInfo.productFilename)
   console.log(`after-pack: bundled CLI copied -> ${dest}`)
+  console.log(`after-pack: Antigravity statusLine helper copied -> ${join(resources, 'antigravity-statusline')}`)
 }

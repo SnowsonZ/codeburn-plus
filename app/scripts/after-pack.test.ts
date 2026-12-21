@@ -1,11 +1,12 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
-const { writeMacCliLauncher } = createRequire(import.meta.url)('./after-pack.cjs') as {
+const { stageAntigravityStatuslineHelper, writeMacCliLauncher } = createRequire(import.meta.url)('./after-pack.cjs') as {
+  stageAntigravityStatuslineHelper: (resources: string) => void
   writeMacCliLauncher: (cliDir: string, executableName: string) => void
 }
 
@@ -27,5 +28,17 @@ describe.skipIf(process.platform === 'win32')('writeMacCliLauncher', () => {
 
     expect(run.status).toBe(0)
     expect(run.stdout).toBe(`1|${realpathSync(cliDir)}/dist/launch.js status --format menubar-json\n`)
+  })
+
+  it('stages the Antigravity statusLine helper in packaged resources', () => {
+    root = mkdtempSync(join(tmpdir(), 'codeburn-after-pack-helper-'))
+    const resources = join(root, 'Resources')
+    mkdirSync(resources, { recursive: true })
+
+    stageAntigravityStatuslineHelper(resources)
+
+    const staged = join(resources, 'antigravity-statusline', 'codeburn-statusline.mjs')
+    expect(existsSync(staged)).toBe(true)
+    expect(readFileSync(staged, 'utf8')).toContain('CODEBURN_AGY_STATUSLINE_OUT')
   })
 })

@@ -329,6 +329,11 @@ function formatQuotaUpdatedAt(iso?: string): string | null {
   return new Intl.DateTimeFormat(localeTag(), { hour: '2-digit', minute: '2-digit' }).format(date)
 }
 
+function isRedundantQuotaLabel(accountLabel: string, providerName: string, planLabel: string | null): boolean {
+  const account = accountLabel.trim().toLowerCase()
+  return account === providerName.trim().toLowerCase() || (!!planLabel && account === planLabel.trim().toLowerCase())
+}
+
 function QuotaPanel({ quota, onReconnect }: {
   quota: QuotaProvider
   onReconnect: () => void
@@ -342,7 +347,8 @@ function QuotaPanel({ quota, onReconnect }: {
         <span className="quota-title">
           {providerName}
           {quota.planLabel ? <small>{quota.planLabel}</small> : null}
-          {quota.accountLabel ? <span className="account-badge">{quota.accountLabel}</span> : null}
+          {quota.accountLabel && !isRedundantQuotaLabel(quota.accountLabel, providerName, quota.planLabel)
+            ? <span className="account-badge">{quota.accountLabel}</span> : null}
           {quota.deviceName ? <span className="device-badge">{quota.deviceName}</span> : null}
         </span>
       }
