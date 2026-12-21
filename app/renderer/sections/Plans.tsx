@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 
 import { CliErrorPanel } from '../components/CliErrorPanel'
 import { ConnectAffordance } from '../components/ConnectAffordance'
@@ -256,9 +256,7 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
         {budgetReport.data && budgetReport.error && <StaleBanner error={budgetReport.error} />}
         {renderQuota(subscribedQuota, quota.error, reconnect, scoped)}
         {codeburn.platform === 'darwin' && codeburn.setBigModelApiKey && (
-          <div className="bigmodel-key-control">
-            <BigModelKeyForm onChanged={() => setBigModelRevision(value => value + 1)} />
-          </div>
+          <BigModelKeyForm onChanged={() => setBigModelRevision(value => value + 1)} />
         )}
         {renderBudgetPlans(budgetReport.data, budgetReport.error, manualPlans)}
       </div>
@@ -362,22 +360,37 @@ function QuotaPanel({ quota, onReconnect }: {
 }
 
 function BigModelKeyForm({ onChanged }: { onChanged: () => void }) {
+  const [configured, setConfigured] = useState<boolean | null>(codeburn.hasBigModelApiKey ? null : false)
   const [open, setOpen] = useState(false)
   const [key, setKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<BigModelKeyResult | null>(null)
 
-  async function changeKey(value: string | null) {
+  useEffect(() => {
+    const check = codeburn.hasBigModelApiKey
+    if (!check) return
+    let cancelled = false
+    void check().then(value => {
+      if (!cancelled) setConfigured(value)
+    }, () => {
+      if (!cancelled) setConfigured(false)
+    })
+    return () => { cancelled = true }
+  }, [])
+
+  async function saveKey(value: string) {
     if (busy || !codeburn.setBigModelApiKey) return
     setBusy(true)
     setResult(null)
     setKey('')
     try {
       const outcome = await codeburn.setBigModelApiKey(value)
-      setResult(outcome)
-      if (outcome === 'saved' || outcome === 'removed') {
+      if (outcome === 'saved' || outcome === 'already-set') {
         setOpen(false)
+        setConfigured(true)
         onChanged()
+      } else {
+        setResult(outcome)
       }
     } catch {
       setResult('storage-error')
@@ -386,10 +399,12 @@ function BigModelKeyForm({ onChanged }: { onChanged: () => void }) {
     }
   }
 
+  if (configured !== false) return null
+
   return (
     <div className="bigmodel-key-control">
       {open ? (
-        <form className="bigmodel-key-form" onSubmit={event => { event.preventDefault(); void changeKey(key) }}>
+        <form className="bigmodel-key-form" onSubmit={event => { event.preventDefault(); void saveKey(key) }}>
           <label>
             {t('plans.bigmodel.key')}
             <input type="password" value={key} onChange={event => setKey(event.target.value)}
@@ -398,9 +413,6 @@ function BigModelKeyForm({ onChanged }: { onChanged: () => void }) {
           <div className="quota-connect">
             <button type="submit" className="btnp btnp-primary" disabled={busy || !key.trim()}>
               {t(busy ? 'plans.bigmodel.checking' : 'plans.bigmodel.connect')}
-            </button>{' '}
-            <button type="button" className="btnp" disabled={busy} onClick={() => void changeKey(null)}>
-              {t('plans.bigmodel.remove')}
             </button>{' '}
             <button type="button" className="btnp" disabled={busy}
               onClick={() => { setOpen(false); setKey(''); setResult(null) }}>

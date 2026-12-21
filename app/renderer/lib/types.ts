@@ -1429,6 +1429,7 @@ export interface CodeburnBridge {
   onDataChanged?(cb: (event: { source: 'local' | 'mirror' }) => void): () => void
   setActivePage?(page: string): void
   /** Local macOS desktop connection. The key is entered once and never returned by the bridge. */
+  hasBigModelApiKey?(): Promise<boolean>
   setBigModelApiKey?(value: string | null): Promise<BigModelKeyResult>
   /** Set by the VS Code extension's webview bridge; absent in the desktop app. */
   readonly host?: 'vscode'

@@ -707,8 +707,10 @@ describe('App shortcuts', () => {
       }])
       return 'saved' as const
     })
-    const bridge = mocks as typeof mocks & { platform?: string; setBigModelApiKey?: typeof setBigModelApiKey }
+    const hasBigModelApiKey = vi.fn(async () => false)
+    const bridge = mocks as typeof mocks & { platform?: string; hasBigModelApiKey?: typeof hasBigModelApiKey; setBigModelApiKey?: typeof setBigModelApiKey }
     bridge.platform = 'darwin'
+    bridge.hasBigModelApiKey = hasBigModelApiKey
     bridge.setBigModelApiKey = setBigModelApiKey
     mocks.getQuota.mockResolvedValue([{
       provider: 'zcode', connection: 'disconnected', planLabel: null, primary: null, details: [], footerLines: [],
@@ -720,14 +722,36 @@ describe('App shortcuts', () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Set up BigModel quota' }))
       const input = screen.getByLabelText('BigModel Coding Plan API key')
       expect(input).toHaveAttribute('type', 'password')
+      expect(screen.queryByRole('button', { name: 'Remove key' })).not.toBeInTheDocument()
       fireEvent.change(input, { target: { value: 'synthetic-id.synthetic-secret' } })
       fireEvent.click(screen.getByRole('button', { name: 'Check and save' }))
       expect(setBigModelApiKey).toHaveBeenCalledWith('synthetic-id.synthetic-secret')
-      expect(await screen.findByText('BigModel quota connected.')).toBeInTheDocument()
       expect(await screen.findByTestId('quota-track-5-hour')).toBeInTheDocument()
       expect(screen.queryByLabelText('BigModel Coding Plan API key')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Set up BigModel quota' })).not.toBeInTheDocument()
     } finally {
       delete bridge.platform
+      delete bridge.hasBigModelApiKey
+      delete bridge.setBigModelApiKey
+    }
+  })
+
+  it('hides BigModel setup when a key is already saved', async () => {
+    const hasBigModelApiKey = vi.fn(async () => true)
+    const bridge = mocks as typeof mocks & { platform?: string; hasBigModelApiKey?: typeof hasBigModelApiKey; setBigModelApiKey?: ReturnType<typeof vi.fn> }
+    bridge.platform = 'darwin'
+    bridge.hasBigModelApiKey = hasBigModelApiKey
+    bridge.setBigModelApiKey = vi.fn()
+    try {
+      render(<App />)
+      expect(await screen.findByText('Most expensive sessions')).toBeInTheDocument()
+      fireEvent.keyDown(document, { key: '8', metaKey: true })
+      expect(await screen.findByText('No quota providers available.')).toBeInTheDocument()
+      expect(hasBigModelApiKey).toHaveBeenCalled()
+      expect(screen.queryByRole('button', { name: 'Set up BigModel quota' })).not.toBeInTheDocument()
+    } finally {
+      delete bridge.platform
+      delete bridge.hasBigModelApiKey
       delete bridge.setBigModelApiKey
     }
   })

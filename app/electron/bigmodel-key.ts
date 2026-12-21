@@ -4,13 +4,22 @@ import path from 'node:path'
 import { atomicWriteSecureFile, readSecureFile } from './quota/security'
 import { fetchZcodeQuota } from './quota/zcode'
 
-export type BigModelKeyResult = 'saved' | 'removed' | 'invalid-key' | 'unavailable' | 'storage-error'
+export type BigModelKeyResult = 'saved' | 'already-set' | 'removed' | 'invalid-key' | 'unavailable' | 'storage-error'
 
 const KEY_FILE = 'bigmodel-coding-plan.key'
 let keyDirectory: string | undefined
 
 /** A background Electron profile still reads the GUI profile's encrypted key. */
 export function setBigModelKeyDirectory(directory: string): void { keyDirectory = directory }
+
+export async function hasBigModelApiKey(): Promise<boolean> {
+  const { app } = await import('electron')
+  try {
+    return await readSecureFile(path.join(keyDirectory ?? app.getPath('userData'), KEY_FILE), 4096) !== null
+  } catch {
+    return false
+  }
+}
 
 export async function readBigModelApiKey(): Promise<string | null> {
   const { app, safeStorage } = await import('electron')
@@ -19,7 +28,7 @@ export async function readBigModelApiKey(): Promise<string | null> {
   return (await safeStorage.decryptStringAsync(Buffer.from(encrypted, 'base64'))).result
 }
 
-/** Validate against the quota API before replacing a saved key. Only the
+/** Validate against the quota API before saving the single key. Only the
  * main process receives or reads the secret, and the IPC reply is an enum. */
 export async function setBigModelApiKey(value: unknown): Promise<BigModelKeyResult> {
   const { app, safeStorage } = await import('electron')
@@ -29,6 +38,7 @@ export async function setBigModelApiKey(value: unknown): Promise<BigModelKeyResu
       await rm(file, { force: true })
       return 'removed'
     }
+    if (await hasBigModelApiKey()) return 'already-set'
     const key = typeof value === 'string' ? value.trim() : ''
     if (key.length > 512 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(key)) return 'invalid-key'
     const { quota } = await fetchZcodeQuota({ readBigModelApiKey: async () => key })

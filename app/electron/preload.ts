@@ -36,6 +36,7 @@ const bridge = {
   hubRegister: (url: string, name?: string, pairingKey?: string) => invoke('codeburn:hubRegister', url, name, pairingKey),
   getAccountConfig: () => invoke('codeburn:getAccountConfig'),
   saveAccountConfig: (patch: Record<string, unknown>) => invoke('codeburn:saveAccountConfig', patch),
+  hasBigModelApiKey: () => invoke('codeburn:hasBigModelApiKey'),
   setBigModelApiKey: (value: string | null) => invoke('codeburn:setBigModelApiKey', value),
   getOverview: (period: string, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string, deviceAccountScope?: DeviceAccountScope, purpose?: 'pr-probe') => invoke('codeburn:getOverview', period, provider, range, configSource, background, scope, deviceAccountScope, purpose),
   getTimeline: (period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getTimeline', period, provider, range, deviceAccountScope),

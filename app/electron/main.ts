@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, powerMonitor, shell, type MenuItemConstructorOptions } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, powerMonitor, shell, type IpcMainInvokeEvent, type MenuItemConstructorOptions } from 'electron'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -7,7 +7,7 @@ import { createBridgeHandlers as createHandlers, hasConfiguredHubs, NO_UPDATE_ST
 import { killAll, reapOrphanServe, resolveCodeburnPath, serveUsage, shutdownAll, spawnCli, spawnCliAction, startServe, setSourceChangedListener, setForegroundReadTracker } from './cli'
 import { MenubarCompanion, readDockEnabled, STARTUP_APPS_SETTINGS_URL } from './menubar'
 import { MacMenubar, type InstallPhase } from './mac-menubar'
-import { readBigModelApiKey, setBigModelApiKey } from './bigmodel-key'
+import { hasBigModelApiKey, readBigModelApiKey, setBigModelApiKey, setBigModelKeyDirectory } from './bigmodel-key'
 import { getQuota, quotaService } from './quota'
 import { ensureAntigravityStatusline } from './quota/antigravity-statusline'
 import { Telemetry } from './telemetry'
@@ -20,7 +20,6 @@ import { createForegroundActivity } from './foreground-activity'
 import { mirrorDirectory, watchMirrorChanges } from './data-changes'
 import { startBackgroundOwnership } from './background-owner'
 import { focusOrCreateWindow, forwardBackgroundActivation } from './background-reopen'
-import { setBigModelKeyDirectory } from './bigmodel-key'
 import { createUpdateChecker, type UpdateChecker, type UpdateStatus } from './updates'
 
 // Initialized in bootstrap() once Electron paths exist; stays null under tests.
@@ -198,13 +197,18 @@ function registerHandlers(): void {
   for (const [channel, handler] of Object.entries(handlers)) {
     ipcMain.handle(channel, (_event, ...args) => handler(...args))
   }
-  ipcMain.handle('codeburn:setBigModelApiKey', async (event, value: unknown) => {
+  const trustedBigModelFrame = (event: IpcMainInvokeEvent): boolean => {
     const frame = event.senderFrame
     const devUrl = process.env.VITE_DEV_SERVER_URL
     const rendererUrl = devUrl ? new URL(devUrl).href : pathToFileURL(path.join(__dirname, '..', 'renderer', 'index.html')).href
-    if (process.platform !== 'darwin' || frame?.parent !== null || frame.url !== rendererUrl) {
-      return { ok: true, value: 'storage-error' }
-    }
+    return process.platform === 'darwin' && frame?.parent === null && frame.url === rendererUrl
+  }
+  ipcMain.handle('codeburn:hasBigModelApiKey', async event => {
+    if (!trustedBigModelFrame(event)) return { ok: true, value: false }
+    return { ok: true, value: await hasBigModelApiKey() }
+  })
+  ipcMain.handle('codeburn:setBigModelApiKey', async (event, value: unknown) => {
+    if (!trustedBigModelFrame(event)) return { ok: true, value: 'storage-error' }
     const result = await setBigModelApiKey(value)
     if (result === 'saved' || result === 'removed') quotaService.invalidate('zcode')
     return { ok: true, value: result }

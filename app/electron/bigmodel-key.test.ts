@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { readBigModelApiKey, setBigModelApiKey } from './bigmodel-key'
+import { hasBigModelApiKey, readBigModelApiKey, setBigModelApiKey } from './bigmodel-key'
 
 const mocks = vi.hoisted(() => ({
   getPath: vi.fn(),
@@ -36,21 +36,31 @@ describe('BigModel credential storage', () => {
   })
 
   it('stores only ciphertext after verification and removes it on request', async () => {
+    await expect(hasBigModelApiKey()).resolves.toBe(false)
     await expect(setBigModelApiKey(apiKey)).resolves.toBe('saved')
     const file = path.join(directory, 'bigmodel-coding-plan.key')
     expect(await readFile(file, 'utf8')).toBe(ciphertext.toString('base64'))
     if (process.platform !== 'win32') expect((await stat(file)).mode & 0o077).toBe(0)
+    await expect(hasBigModelApiKey()).resolves.toBe(true)
     await expect(readBigModelApiKey()).resolves.toBe(apiKey)
     expect(mocks.decryptStringAsync).toHaveBeenCalledWith(ciphertext)
     await expect(setBigModelApiKey(null)).resolves.toBe('removed')
+    await expect(hasBigModelApiKey()).resolves.toBe(false)
     await expect(readBigModelApiKey()).resolves.toBeNull()
   })
 
-  it('preserves a working saved key when the replacement is rejected', async () => {
+  it('keeps the first saved key and rejects a second one', async () => {
+    await expect(setBigModelApiKey(apiKey)).resolves.toBe('saved')
+    await expect(setBigModelApiKey('different-id.invalid-secret')).resolves.toBe('already-set')
+    expect(mocks.fetchZcodeQuota).toHaveBeenCalledTimes(1)
+    expect(mocks.encryptStringAsync).toHaveBeenCalledTimes(1)
+    await expect(readBigModelApiKey()).resolves.toBe(apiKey)
+  })
+
+  it('keeps the first saved key when validation of a proposed key would fail', async () => {
     await expect(setBigModelApiKey(apiKey)).resolves.toBe('saved')
     mocks.fetchZcodeQuota.mockResolvedValue({ quota: { connection: 'terminalFailure' } })
-    await expect(setBigModelApiKey('different-id.invalid-secret')).resolves.toBe('invalid-key')
-    expect(mocks.encryptStringAsync).toHaveBeenCalledTimes(1)
+    await expect(setBigModelApiKey('different-id.invalid-secret')).resolves.toBe('already-set')
     await expect(readBigModelApiKey()).resolves.toBe(apiKey)
   })
 
@@ -58,6 +68,7 @@ describe('BigModel credential storage', () => {
     mocks.isAsyncEncryptionAvailable.mockResolvedValue(false)
     await expect(setBigModelApiKey(apiKey)).resolves.toBe('storage-error')
     expect(mocks.encryptStringAsync).not.toHaveBeenCalled()
+    await expect(hasBigModelApiKey()).resolves.toBe(false)
     await expect(readBigModelApiKey()).resolves.toBeNull()
   })
 })

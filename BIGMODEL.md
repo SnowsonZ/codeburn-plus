@@ -4,7 +4,7 @@
 
 1. 打开 `app/release/mac-arm64/CodeBurn.app`。
 2. 在 **Plans → ZCode → 设置 BigModel 额度** 输入 BigModel 个人编程套餐的 API Key，选择 **验证并保存**。
-3. 以后在同一窗口刷新额度。更换 Key 时，应用会先验证新 Key。可以用 **移除 Key** 删除本地保存值。
+3. 只允许保存一个 Key。设置完成后设置按钮会隐藏，以后在同一窗口刷新额度。
 
 应用使用固定的 BigModel 官方额度接口和 macOS 加密存储。原 CodeBurn 可同时保留。此构建使用独立的应用 ID `local.codeburn.bigmodel`，通过本项目重新构建升级。BigModel 团队组织与项目的额度和 ZCode Start Plan 使用各自的账户接口，本地版支持国内个人 Coding Plan。
 
