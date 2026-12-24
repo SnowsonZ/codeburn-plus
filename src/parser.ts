@@ -7153,44 +7153,48 @@ async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilte
   }
 
   // A complete cache refresh is a strict read/reconcile/parse/save transaction.
-  // Keep the snapshot loaded before acquisition: timeout/unavailable paths serve
-  // exactly this complete snapshot and never mutate or invalidate the holder.
-  // Heartbeat the WAIT too, not just the parse behind it. This is the one place
-  // a healthy process is deliberately idle for a long stretch, and the desktop
-  // and menubar watchdogs read silence as a dead child - which is how a waiter
-  // blocked on an abandoned lock got killed at 45s and minted the next stale
-  // lock (#1117). runParse arms its own keepalive; this covers the gap before it.
-  startProgressKeepalive()
-  let refresh: RefreshLockOutcome
-  const refreshWaitStarted = performance.now()
-  try {
-    refresh = await acquireCacheRefreshLock(interactiveRefreshWaitMs === undefined ? undefined : { waitMs: interactiveRefreshWaitMs })
-  } finally {
-    stopProgressKeepalive()
-  }
-  if (process.env['CODEBURN_VERBOSE'] === '1') {
-    process.stderr.write(`codeburn: startup timing refresh-lock=${(performance.now() - refreshWaitStarted).toFixed(1)}ms outcome=${refresh.outcome}\n`)
-  }
-  if (refresh.outcome === 'timed-out' || refresh.outcome === 'unavailable') {
-    return runParse(key, diskCache, dateRange, providerFilter, { readOnly: true, burstSig, parseStartedAt })
-  }
-  // Every other outcome reloads, so the snapshot goes first: two views of a
-  // large cache are never held at once.
-  diskCache = null
-  if (refresh.outcome === 'completed-by-other') {
-    return runParse(key, await loadCache(loadScope, true), dateRange, providerFilter, { readOnly: true, burstSig, parseStartedAt })
-  }
+  // Another writer can finish a different provider while this scoped query is
+  // waiting. Reuse its published snapshot only when our own hydration is complete.
+  // Background/one-shot readers reacquire on stale results; interactive bounded
+  // first-paint reads retain their existing latency/partial-data contract.
+  for (let completedByOtherRetries = 0; ; ) {
+    startProgressKeepalive()
+    let refresh: RefreshLockOutcome
+    const refreshWaitStarted = performance.now()
+    try {
+      refresh = await acquireCacheRefreshLock(interactiveRefreshWaitMs === undefined ? undefined : { waitMs: interactiveRefreshWaitMs })
+    } finally {
+      stopProgressKeepalive()
+    }
+    if (process.env['CODEBURN_VERBOSE'] === '1') {
+      process.stderr.write(`codeburn: startup timing refresh-lock=${(performance.now() - refreshWaitStarted).toFixed(1)}ms outcome=${refresh.outcome}\n`)
+    }
+    if (refresh.outcome === 'timed-out' || refresh.outcome === 'unavailable') {
+      return runParse(key, diskCache, dateRange, providerFilter, { readOnly: true, burstSig, parseStartedAt })
+    }
+    // Every other outcome reloads, so the original snapshot goes first.
+    diskCache = null
+    if (refresh.outcome === 'completed-by-other') {
+      diskCache = await loadCache(loadScope, true)
+      const served = await runParse(key, diskCache, dateRange, providerFilter, { readOnly: true, burstSig, parseStartedAt })
+      if (sessionHydrationComplete || interactiveRefreshWaitMs !== undefined || completedByOtherRetries >= 2) return served
+      completedByOtherRetries++
+      sessionCache.delete(key)
+      reportSignal?.throwIfAborted()
+      continue
+    }
 
-  try {
-    // Reload only after ownership is canonical; this closes the lost-update
-    // window between the pre-gate read and the holder's completed publication.
-    diskCache = await loadCache(loadScope, true)
-    return await runParse(key, diskCache, dateRange, providerFilter, { refreshLock: refresh.handle, burstSig, parseStartedAt })
-  } catch (err) {
-    if (!(err instanceof RefreshFenceLostError) && !(err instanceof RefreshPublicationUnavailableError)) throw err
-    return runParse(key, await loadCache(loadScope, true), dateRange, providerFilter, { readOnly: true, burstSig, parseStartedAt })
-  } finally {
-    await refresh.handle.release()
+    try {
+      // Reload only after ownership is canonical; this closes the lost-update
+      // window between the pre-gate read and the holder's completed publication.
+      diskCache = await loadCache(loadScope, true)
+      return await runParse(key, diskCache, dateRange, providerFilter, { refreshLock: refresh.handle, burstSig, parseStartedAt })
+    } catch (err) {
+      if (!(err instanceof RefreshFenceLostError) && !(err instanceof RefreshPublicationUnavailableError)) throw err
+      return runParse(key, await loadCache(loadScope, true), dateRange, providerFilter, { readOnly: true, burstSig, parseStartedAt })
+    } finally {
+      await refresh.handle.release()
+    }
   }
 }
 

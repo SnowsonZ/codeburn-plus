@@ -3,13 +3,15 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
-const lockState = vi.hoisted(() => ({ real: false }))
+const lockState = vi.hoisted(() => ({ real: false, completedByOther: 0 }))
 vi.mock('../src/cache-refresh-lock.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../src/cache-refresh-lock.js')>()
   return {
     ...original,
-    acquireCacheRefreshLock: async (...args: Parameters<typeof original.acquireCacheRefreshLock>) =>
-      lockState.real ? original.acquireCacheRefreshLock(...args) : { outcome: 'timed-out' as const },
+    acquireCacheRefreshLock: async (...args: Parameters<typeof original.acquireCacheRefreshLock>) => {
+      if (lockState.completedByOther > 0) { lockState.completedByOther--; return { outcome: 'completed-by-other' as const } }
+      return lockState.real ? original.acquireCacheRefreshLock(...args) : { outcome: 'timed-out' as const }
+    },
   }
 })
 
@@ -40,6 +42,7 @@ async function writeSession(value: number): Promise<void> {
 beforeEach(async () => {
   clearSessionCache()
   lockState.real = false
+  lockState.completedByOther = 0
   root = await mkdtemp(join(tmpdir(), 'cb-refresh-timeout-'))
   const home = join(root, 'home')
   const project = join(home, 'projects', 'proj')
@@ -94,6 +97,28 @@ describe('parseAllSessions warm refresh timeout', () => {
     const retried = await parseAllSessions(undefined, 'claude')
     expect(output(retried)).toBe(5000)
     expect(isSessionHydrationComplete()).toBe(true)
+  })
+
+  it('reacquires after another provider completed a refresh but this scoped usage is stale', async () => {
+    await writeSession(50)
+    expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)
+    await writeSession(5000)
+    clearSessionCache()
+    lockState.real = true
+    lockState.completedByOther = 1
+    expect(output(await parseAllSessions(undefined, 'claude'))).toBe(5000)
+    expect(isSessionHydrationComplete()).toBe(true)
+  })
+
+  it('retains the stale verdict if other refreshes repeatedly win', async () => {
+    await writeSession(50)
+    expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)
+    await writeSession(5000)
+    clearSessionCache()
+    lockState.real = true
+    lockState.completedByOther = 3
+    expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)
+    expect(isSessionHydrationComplete()).toBe(false)
   })
 
   it('marks a read-only cached source stale when its file was removed', async () => {

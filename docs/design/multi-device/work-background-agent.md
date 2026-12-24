@@ -24,3 +24,7 @@ node app/scripts/background-agent.mjs uninstall
 - 普通 Hub 同步在本机每日缓存未覆盖昨天、未完成或时区变化时，调用同一全工具日缓存归并入口；仅上传完整补算的结果，部分扫描保留既有基线。紧急退出同步和指定历史回填不额外触发全量计算。
 - Mac 小组件用同一七个本地日历日窗口读取远端会话和已封账日汇总；按 `日期 × 设备 × 工具` 择一使用更完整且不损失已确认账号的数据，绝不把两种来源相加。明细缺失时保留历史汇总，读取失败保留上一份完整快照。
 - 验收：跨午夜或日汇总延迟，昨天仍进入趋势；重复上传不增长用量；旧会话和汇总中已确认的账号不丢失。`tests/hub-client.test.ts`、`tests/hub-widget-mirror-cli.test.ts`、`app/electron/widget-snapshot.test.ts` 覆盖上述路径。
+
+## 并发刷新不能冒充本次查询完整
+
+后台 Widget 按 provider 查询时，缓存刷新锁的 `completed-by-other` 只说明另一写者结束，不说明其覆盖本 provider。先重读已发布快照并检查本次 hydration；若仍 stale，后台/一次性查询最多再次获取锁两次，拿到锁才重算。交互式限时首屏保留原有快照回退策略；无法获得完整数据仍保留旧 Widget，既不伪造新时间也不把缺失用量当零。回归由 `tests/parser-cache-refresh-timeout.test.ts` 覆盖跨 provider 竞争及持续失败的真实 stale 判定。
