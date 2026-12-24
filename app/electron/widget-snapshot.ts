@@ -410,12 +410,12 @@ async function readMirrorOverlay(mirrorsDir: string, windowDaySet: Set<string>, 
   }
 
   if (hasSessionShards) {
-    const result = object(await readUsage(['_widget-mirror-today', '--timezone', zone], { priority: 'background', signal }))
+    const result = object(await readUsage(['_widget-mirror-today', '--days', '7', '--timezone', zone], { priority: 'background', signal }))
     if (result?.day !== day || !Array.isArray(result.records)) throw new Error('Incomplete mirrored widget usage')
     const liveRecords: WidgetUsageRecord[] = []
     for (const value of result.records) {
       const row = object(value)
-      if (!row || row.day !== day || typeof row.deviceId !== 'string' || !deviceDirs.includes(row.deviceId) ||
+      if (!row || typeof row.day !== 'string' || !windowDaySet.has(row.day) || typeof row.deviceId !== 'string' || !deviceDirs.includes(row.deviceId) ||
         typeof row.accountId !== 'string' || !row.accountId || typeof row.agent !== 'string' || !isWidgetAgent(row.agent) ||
         ![row.tokens, row.input, row.cached].every(n => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0) ||
         (row.cached as number) > (row.input as number) || (row.input as number) > (row.tokens as number)) {
@@ -423,15 +423,14 @@ async function readMirrorOverlay(mirrorsDir: string, windowDaySet: Set<string>, 
       }
       liveRecords.push(row as WidgetUsageRecord)
     }
-    const cell = (record: WidgetUsageRecord) => `${record.deviceId}\u0000${record.agent}`
+    const cell = (record: WidgetUsageRecord) => `${record.day}\u0000${record.deviceId}\u0000${record.agent}`
     const totals = (rows: WidgetUsageRecord[]) => {
       const map = new Map<string, number>()
       for (const row of rows) map.set(cell(row), (map.get(cell(row)) ?? 0) + row.tokens)
       return map
     }
-    const dailyTotals = totals(records.filter(row => row.day === day))
+    const dailyTotals = totals(records)
     const liveTotals = totals(liveRecords)
-    const dailyToday = records.filter(row => row.day === day)
     const namedTotals = (rows: WidgetUsageRecord[]) => {
       const map = new Map<string, number>()
       for (const row of rows) if (row.accountId !== 'unattributed') {
@@ -440,7 +439,7 @@ async function readMirrorOverlay(mirrorsDir: string, windowDaySet: Set<string>, 
       }
       return map
     }
-    const dailyNamed = namedTotals(dailyToday)
+    const dailyNamed = namedTotals(records)
     const liveNamed = namedTotals(liveRecords)
     const useLive = new Set([...liveTotals].filter(([key, total]) =>
       total >= (dailyTotals.get(key) ?? 0) &&
@@ -448,7 +447,7 @@ async function readMirrorOverlay(mirrorsDir: string, windowDaySet: Set<string>, 
     ).map(([key]) => key))
     for (let i = records.length - 1; i >= 0; i--) {
       const row = records[i]!
-      if (row.day === day && useLive.has(cell(row))) records.splice(i, 1)
+      if (useLive.has(cell(row))) records.splice(i, 1)
     }
     for (const row of liveRecords) {
       if (useLive.has(cell(row))) {

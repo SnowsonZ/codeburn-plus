@@ -26,7 +26,10 @@ it('reads old and duplicate mirror shards once, retaining device and call accoun
       totalInputTokens: 10, totalOutputTokens: 2, totalCacheReadTokens: 5, totalCacheWriteTokens: 1 }
     const spanning = { ...aggregate, sessionId: 'spanning', firstTimestamp: new Date(midnight.getTime() - 1).toISOString(), totalInputTokens: 1000 }
     await writeFile(join(dir, '2020-01.json'), JSON.stringify([session, aggregate, spanning]))
-    await writeFile(join(dir, '2021-01.json'), JSON.stringify([session]))
+    const yesterday = new Date(midnight.getTime() - 60_000).toISOString()
+    const previousCall = { ...call, timestamp: yesterday, deduplicationKey: 'yesterday' }
+    const extended = { ...session, turns: [{ timestamp: yesterday, assistantCalls: [previousCall] }, ...session.turns] }
+    await writeFile(join(dir, '2021-01.json'), JSON.stringify([extended]))
     const result = await run(process.execPath, ['--import', 'tsx', 'src/cli.ts', '_widget-mirror-today', '--timezone', 'Asia/Taipei'], {
       cwd: process.cwd(), env: { ...process.env, HOME: home, USERPROFILE: home, CODEBURN_CACHE_DIR: join(home, 'cache') }, timeout: 20000,
     })
@@ -35,6 +38,12 @@ it('reads old and duplicate mirror shards once, retaining device and call accoun
       { day: parsed.day, deviceId: 'remote', accountId: 'aggregate', agent: 'zcode', tokens: 18, input: 16, cached: 5 },
       { day: parsed.day, deviceId: 'remote', accountId: 'call-account', agent: 'codex', tokens: 18, input: 16, cached: 5 },
     ])
+    const weekResult = await run(process.execPath, ['--import', 'tsx', 'src/cli.ts', '_widget-mirror-today', '--days', '7', '--timezone', 'Asia/Taipei'], {
+      cwd: process.cwd(), env: { ...process.env, HOME: home, USERPROFILE: home, CODEBURN_CACHE_DIR: join(home, 'cache') }, timeout: 20000,
+    })
+    const week = JSON.parse(weekResult.stdout)
+    expect(week.records).toContainEqual({ day: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(yesterday)), deviceId: 'remote', accountId: 'call-account', agent: 'codex', tokens: 18, input: 16, cached: 5 })
+    expect(week.records.filter((r: { day: string }) => r.day === today)).toEqual(parsed.records)
     await writeFile(join(dir, '2021-01.json'), '{')
     await expect(run(process.execPath, ['--import', 'tsx', 'src/cli.ts', '_widget-mirror-today'], {
       cwd: process.cwd(), env: { ...process.env, HOME: home, USERPROFILE: home, CODEBURN_CACHE_DIR: join(home, 'cache') }, timeout: 20000,

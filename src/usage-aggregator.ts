@@ -286,7 +286,7 @@ async function attributeLocalProjects(projects: ProjectSummary[]): Promise<Proje
   return applyAccounts(projects, { deviceId, deviceName: config.deviceName?.trim() || hostname(), config: durableConfig })
 }
 
-async function hydrateCache(): Promise<DailyCache> {
+export async function hydrateCache(): Promise<DailyCache> {
   try {
     return await ensureCacheHydrated(
       // The cache writer seals whole days, gateway slice included: a past

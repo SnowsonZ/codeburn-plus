@@ -597,7 +597,10 @@ const program = new Command()
   .option('--timezone <zone>', 'IANA timezone for date grouping (e.g. Asia/Tokyo, America/New_York)')
   .option('--exact-project', 'A --project/--exclude path matches that folder only, not every checkout of its repository')
 
-program.command('_widget-mirror-today', { hidden: true }).action(async () => {
+program.command('_widget-mirror-today', { hidden: true })
+  .option('--days <count>', 'Return one or seven calendar days', '1')
+  .action(async (options: { days: string }) => {
+  if (options.days !== '1' && options.days !== '7') throw new Error('Invalid widget usage window')
   const { MirrorStore } = await import('./hub/mirror-store.js')
   const { buildWidgetSnapshotV2 } = await import('./hub/widget-snapshot-v2.js')
   const { readdir, readFile } = await import('node:fs/promises')
@@ -627,7 +630,7 @@ program.command('_widget-mirror-today', { hidden: true }).action(async () => {
   const { loadSingleAccountPolicy } = await import('./single-account-policy.js')
   const policy = config.singleAccountProviders ? await loadSingleAccountPolicy(config, store, 'local', [], sessions) : undefined
   const snapshot = buildWidgetSnapshotV2({ sessions: policy ? sessions.map(session => policy.projectSession(session, 'local')) : sessions, quotaSnapshots: [], devices: [], now })
-  process.stdout.write(JSON.stringify({ day: snapshot.usage.day, records: snapshot.usage.records.filter(record => record.day === snapshot.usage.day) }))
+  process.stdout.write(JSON.stringify({ day: snapshot.usage.day, records: options.days === '7' ? snapshot.usage.records : snapshot.usage.records.filter(record => record.day === snapshot.usage.day) }))
 })
 
 program.hook('preAction', async (thisCommand) => {

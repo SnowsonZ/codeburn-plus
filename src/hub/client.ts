@@ -8,7 +8,7 @@ import { basename, dirname, join } from 'path'
 import { antigravityFallbackId, applyAccounts, hasHermesBillingMappings, observeCodexAccount, recordZcodeObservation } from '../account-resolver.js'
 import { getCodeburnCacheDir } from '../cache-dir.js'
 import { readConfig, type CodeburnConfig, type HubConfig } from '../config.js'
-import { assignAntigravityFallbackDay, applyDailyAccountRules, loadDailyCache, type DailyEntry } from '../daily-cache.js'
+import { assignAntigravityFallbackDay, applyDailyAccountRules, loadDailyCache, currentTzKey, toDateString, type DailyEntry } from '../daily-cache.js'
 import { findingClass, findingUSD, scanAndDetect } from '../optimize.js'
 import { parseAllSessions } from '../parser.js'
 import { collectQuota, type QuotaReport } from '../quota/index.js'
@@ -309,7 +309,18 @@ async function collectLocalPushData(
   }
 
   if (!opts.skipLocalScan && opts.dailyEntries === undefined) {
-    const cache = await loadDailyCache().catch(() => null)
+    let cache = await loadDailyCache().catch(() => null)
+    // A headless spoke may never receive an all-provider report query. Use the
+    // canonical daily-cache writer to close missing calendar days before upload.
+    // Never seal the partial result of an interrupted scan, and don't make a
+    // shutdown, explicit history backfill or injected-data sync do this work.
+    const yesterday = toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))
+    if (opts.sessions === undefined && !opts.urgent && !opts.historyFrom && !opts.signal?.aborted &&
+        (!cache?.complete || !cache.lastComputedDate || cache.lastComputedDate < yesterday || cache.tzKey !== currentTzKey())) {
+      const { hydrateCache } = await import('../usage-aggregator.js')
+      const hydrated = await hydrateCache()
+      if (hydrated.complete === true && hydrated.lastComputedDate && hydrated.lastComputedDate >= yesterday && hydrated.tzKey === currentTzKey()) cache = hydrated
+    }
     const mapsHermes = hasHermesBillingMappings(config)
     const history = cache && !opts.urgent && mapsHermes
       ? await projectHermesAccountDays(cache.days, syncConfig, device.id, device.name).catch(() => cache.days)

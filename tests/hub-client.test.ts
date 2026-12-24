@@ -82,6 +82,36 @@ afterEach(async () => {
 })
 
 describe('Hub Spoke client (syncOnce & failover)', () => {
+  it('hydrates missing closed days on ordinary headless sync without replacing cached history on a partial scan', async () => {
+    const dir = await makeTempDir()
+    const server = new HubServer({ port: 0, host: '127.0.0.1', dataDir: join(dir, 'hub') })
+    servers.push(server)
+    const { url } = await server.start()
+    const registered = await fetch(`${url}/api/v1/devices/register`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${server.getPairingKey()}` }, body: JSON.stringify({ id: 'source', name: 'source', fingerprint: 'fixture' }) }).then(r => r.json() as Promise<{ syncToken: string }>)
+    const now = new Date()
+    const yesterday = dailyCache.toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))
+    const prior = dailyCache.toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2))
+    const oldDay = { date: prior, cost: 1, savingsUSD: 0, calls: 1, sessions: 1, inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, editTurns: 0, oneShotTurns: 0, models: {}, categories: {}, providers: { codex: { cost: 1, calls: 1 } } }
+    const newDay = { ...oldDay, date: yesterday, inputTokens: 100, outputTokens: 20 }
+    const stale = { ...dailyCache.emptyCache(), lastComputedDate: prior, complete: true, days: [oldDay] }
+    const complete = { ...stale, lastComputedDate: yesterday, days: [oldDay, newDay] }
+    const load = vi.spyOn(dailyCache, 'loadDailyCache').mockResolvedValue(stale)
+    const hydrate = vi.spyOn(dailyCache, 'ensureCacheHydrated').mockResolvedValueOnce(complete).mockResolvedValueOnce({ ...stale, complete: false, days: [{ ...oldDay, inputTokens: 1 }] })
+    const parse = vi.spyOn(parser, 'parseAllSessions').mockResolvedValue([])
+    const opts = { config: { hubs: [{ id: 'hub', name: 'Hub', url }] }, authStore: { version: 1 as const, tokens: { hub: { hubId: 'hub', url, deviceId: 'source', syncToken: registered.syncToken, updatedAt: '' } } }, device: { id: 'source', name: 'source' }, statePath: join(dir, 'state'), mirrorStore: new MirrorStore(join(dir, 'mirror')), yieldRecords: [], optimizeFindings: [], quotaSnapshots: [], includeQuota: false }
+    try {
+      expect((await syncOnce(opts)).ok).toBe(true)
+      expect(hydrate).toHaveBeenCalledTimes(1)
+      expect((await server.store.readDailyEntries('source')).map(row => [row.date, row.inputTokens])).toEqual([[prior, 10], [yesterday, 100]])
+      expect((await syncOnce(opts)).ok).toBe(true)
+      expect((await server.store.readDailyEntries('source')).map(row => [row.date, row.inputTokens])).toEqual([[prior, 10], [yesterday, 100]])
+      load.mockResolvedValue(complete)
+      expect((await syncOnce(opts)).ok).toBe(true)
+      expect(hydrate).toHaveBeenCalledTimes(2)
+      expect((await syncOnce({ ...opts, urgent: true })).ok).toBe(true)
+      expect(hydrate).toHaveBeenCalledTimes(2)
+    } finally { hydrate.mockRestore(); load.mockRestore(); parse.mockRestore() }
+  })
   it('does not persist explicit date-only account projections in outgoing session or daily data', async () => {
     const dir = await makeTempDir()
     const server = new HubServer({ port: 0, host: '127.0.0.1', dataDir: join(dir, 'hub') })
@@ -95,7 +125,9 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
     const session = { ...makeSession('historical', 'source', 'source', start.toISOString()), account: { id: 'unattributed', provider: 'codex', label: 'unattributed' } }
     const parsed = [{ sessions: [session] }] as unknown as Awaited<ReturnType<typeof parser.parseAllSessions>>
     const parse = vi.spyOn(parser, 'parseAllSessions').mockResolvedValue(parsed)
-    const load = vi.spyOn(dailyCache, 'loadDailyCache').mockResolvedValue({ ...dailyCache.emptyCache(), tzKey: dailyCache.currentTzKey(), days: [day] })
+    const fixtureCache = { ...dailyCache.emptyCache(), tzKey: dailyCache.currentTzKey(), days: [day] }
+    const load = vi.spyOn(dailyCache, 'loadDailyCache').mockResolvedValue(fixtureCache)
+    const hydrate = vi.spyOn(dailyCache, 'ensureCacheHydrated').mockResolvedValue(fixtureCache)
     try {
       const result = await syncOnce({
         config: { hubs: [{ id: 'hub', name: 'Hub', url }], accountBackfillRules: [{ id: 'codex-manual', label: 'Manual', provider: 'codex', deviceId: 'source', from: start.toISOString(), until: until.toISOString(), dailyDate: dayDate }] },
@@ -106,7 +138,7 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
       expect(result.ok).toBe(true)
       expect((await server.store.readSessions(['source']))[0]!.account?.id).toBe('unattributed')
       expect((await server.store.readDailyEntries('source'))[0]!.byAccount?.unattributed?.cost).toBe(2)
-    } finally { parse.mockRestore(); load.mockRestore() }
+    } finally { parse.mockRestore(); load.mockRestore(); hydrate.mockRestore() }
   })
   it('uses a longer bounded request timeout only for historical sync, unless explicitly set', async () => {
     const dir = await makeTempDir()
