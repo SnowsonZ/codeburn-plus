@@ -234,8 +234,10 @@ function mergeSessionVariants<T extends SessionSummary>(a: T, b: T, strict = fal
     const olderFirstMs = Date.parse(older.firstTimestamp)
     // Starting at the session's first call makes this a complete-from-start
     // revision, so calls missing from it are deletions even when they sat
-    // after the new last call (rolled-back tail).
-    const replacesFromStart = Number.isFinite(firstMs) && Number.isFinite(olderFirstMs) && firstMs <= olderFirstMs
+    // after the new last call (rolled-back tail). A forced full-history push
+    // is also complete from the start even when leading calls were deleted.
+    const replacesFromStart = (newer as Partial<SyncedSessionRecord>).complete === true ||
+      (Number.isFinite(firstMs) && Number.isFinite(olderFirstMs) && firstMs <= olderFirstMs)
     if (newerKeys.length > 0 && ((replacesFromStart) || (Number.isFinite(firstMs) && Number.isFinite(lastMs) && firstMs <= lastMs))) {
       const olderKeys = calls(older)
       let flatIndex = 0
@@ -273,7 +275,7 @@ function mergeSessionVariants<T extends SessionSummary>(a: T, b: T, strict = fal
   if (ak.length === 0 || bk.length === 0) {
     if (strict && (ak.length !== bk.length) && ((ak.length === 0 && a.apiCalls > 0) || (bk.length === 0 && b.apiCalls > 0))) throw new Error('Cannot safely merge an aggregate-only session')
     selected = ak.length === bk.length ? (sessionRecency(b) >= sessionRecency(a) ? b : a) : ak.length ? a : b
-  } else if (aContains && bContains && a.firstTimestamp === b.firstTimestamp && a.lastTimestamp === b.lastTimestamp) selected = sessionRecency(b) >= sessionRecency(a) ? b : a
+  } else if (aContains && bContains) selected = sessionRecency(b) >= sessionRecency(a) ? b : a
   else {
     // Keep the earlier transcript as the anchor. Attach additions to a turn
     // sharing a call, or retain them as their own turn when no overlap exists.

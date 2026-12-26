@@ -281,7 +281,10 @@ async function collectLocalPushData(
   const sessionMetaById = new Map<string, { provider: string; date: string; accountId?: string; project?: string }>()
 
   if (!opts.skipLocalScan && opts.sessions === undefined) {
-    const parsed = await parseAllSessions(range, 'all')
+    // A forced resync sends complete history so the Hub can supersede stale
+    // calls (including a deleted leading prefix) in existing session shards.
+    const completeHistory = opts.force === true && !opts.historyFrom
+    const parsed = await parseAllSessions(completeHistory ? undefined : range, 'all')
     attributedProjects = await applyAccounts(parsed, { deviceId: device.id, deviceName: device.name, config: syncConfig })
     const sinceMs = sinceCursor ? Date.parse(sinceCursor) : NaN
     const allAttributedSessions = attributedProjects.flatMap(p => p.sessions)
@@ -302,7 +305,13 @@ async function collectLocalPushData(
       // A session summary changes whenever its source content changes; stamp
       // the revision at push time so deletions/rollbacks that do not advance
       // lastTimestamp still beat the older Hub revision on merge.
-      .map(s => sanitizeOutboundSession({ ...s, project: sessionMetaById.get(s.sessionId)?.project ?? "unknown", device, updatedAt: nowIso }))
+      .map(s => sanitizeOutboundSession({
+        ...s,
+        project: sessionMetaById.get(s.sessionId)?.project ?? "unknown",
+        device,
+        updatedAt: nowIso,
+        ...(completeHistory ? { complete: true as const } : {}),
+      }))
   } else {
     sessions = sessions.map(s => {
       sessionMetaById.set(s.sessionId, {

@@ -103,6 +103,8 @@ export type WidgetQuotaSnapshot = {
 
 export type SyncedSessionRecord = SessionSummary & {
   updatedAt: string
+  /** Full-history push: a newer revision supersedes every older call not present in it. */
+  complete?: true
 }
 
 export type SyncPushRequest = {
@@ -566,8 +568,9 @@ export function sanitizeOutboundSession<T extends SessionSummary>(session: T, fo
     : (session.device ? sanitizeDeviceRef(session.device) : undefined)
   const account = sanitizeAccountRef(session.account)
   const updatedAt = (session as Partial<SyncedSessionRecord>).updatedAt
+  const complete = (session as Partial<SyncedSessionRecord>).complete === true
 
-  const clean: SessionSummary & { updatedAt?: string } = {
+  const clean: SessionSummary & { updatedAt?: string; complete?: true } = {
     sessionId: redactSensitiveText(session.sessionId, 160),
     project: sanitizedProject,
     ...(device ? { device } : {}),
@@ -636,6 +639,7 @@ export function sanitizeOutboundSession<T extends SessionSummary>(session: T, fo
           },
         }
       : {}),
+    ...(complete ? { complete: true as const } : {}),
     ...(safeTimestamp(updatedAt) ? { updatedAt: safeTimestamp(updatedAt) } : {}),
   }
 

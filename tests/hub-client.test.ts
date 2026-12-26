@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { encodePushBatches, fetchRemoteSessionWhy, readSyncState, runWhyWorker, syncOnce, type SpokeWhyServerHandle } from '../src/hub/client.js'
 import { MirrorStore } from '../src/hub/mirror-store.js'
 import { HubServer } from '../src/hub/server.js'
+import { buildWidgetSnapshotV2 } from '../src/hub/widget-snapshot-v2.js'
 import { buildMenubarPayloadForRange } from '../src/usage-aggregator.js'
 import { readAccountLog } from '../src/account-resolver.js'
 import type { OptimizeFindingRecord, QuotaSnapshotRecord, SyncedSessionRecord, YieldSessionRecord } from '../src/hub/types.js'
@@ -172,6 +173,68 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
       expect(synced.updatedAt > currentSession.updatedAt).toBe(true)
     } finally {
       load.mockRestore(); parse.mockRestore(); accounts.mockRestore()
+    }
+  })
+  it('replaces a stale leading prefix on the Hub with a forced complete-history sync and matches the CLI total', async () => {
+    const dir = await makeTempDir()
+    const server = new HubServer({ port: 0, host: '127.0.0.1', dataDir: join(dir, 'hub') })
+    servers.push(server)
+    const { url } = await server.start()
+    const registered = await fetch(`${url}/api/v1/devices/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${server.getPairingKey()}` },
+      body: JSON.stringify({ id: 'source', name: 'source', fingerprint: 'fixture' }),
+    }).then(r => r.json() as Promise<{ syncToken: string }>)
+    const base = makeSession('ses_d6987ef44ffdtDzbbc0NV38Ixz', 'source', 'source', '2026-12-21T02:39:40.789Z')
+    const turn = {
+      userMessage: '', sessionId: base.sessionId, timestamp: '2026-12-21T02:39:40.789Z', category: 'coding' as const,
+      retries: 0, hasEdits: false, assistantCalls: [] as Array<Record<string, unknown>>,
+    }
+    const call = (timestamp: string, suffix: string, inputTokens: number, cacheReadInputTokens: number, outputTokens: number, reasoningTokens: number) => ({
+      provider: 'opencode', model: 'deepseek-v4.1-flash', timestamp,
+      deduplicationKey: `opencode:${base.sessionId}:${suffix}`, costUSD: 1,
+      usage: { inputTokens, outputTokens, reasoningTokens, cacheReadInputTokens, cacheCreationInputTokens: 0, cachedInputTokens: cacheReadInputTokens, webSearchRequests: 0 },
+      tools: [], mcpTools: [], skills: [], subagentTypes: [], hasAgentSpawn: false, hasPlanMode: false, speed: 'standard' as const,
+    })
+    const makeTurn = (timestamp: string, c: ReturnType<typeof call>) => ({ ...turn, timestamp, assistantCalls: [c] })
+    const ghostA = call('2026-12-21T02:39:40.789Z', 'msg_2967810f2001', 9987, 2432, 130, 85)
+    const ghostB = call('2026-12-21T02:39:44.003Z', 'msg_296781d81001', 269, 12544, 121, 995)
+    const live = call('2026-12-21T02:40:11.604Z', 'msg_296788950001', 800000, 0, 9007, 0)
+    const stale = {
+      ...base, firstTimestamp: ghostA.timestamp, lastTimestamp: '2026-12-21T03:16:07.674Z',
+      updatedAt: '2026-12-21T03:17:20.157Z', apiCalls: 3, totalInputTokens: 1000, totalOutputTokens: 9007, totalCacheReadTokens: 0,
+      turns: [makeTurn(ghostA.timestamp, ghostA), makeTurn(ghostB.timestamp, ghostB), makeTurn(live.timestamp, live)],
+    } as unknown as SyncedSessionRecord
+    await server.store.upsertSessions('source', [stale], '2026-12-21T03:17:20.157Z')
+    const before = buildWidgetSnapshotV2({
+      sessions: await server.store.readSessions(['source']), quotaSnapshots: [], devices: [],
+      now: new Date('2026-12-26T16:00:00.000Z'),
+    })
+    expect(before.usage.days.find(day => day.day === '2026-12-21')?.tokens).toBe(835570)
+    const currentSession = {
+      ...stale, firstTimestamp: live.timestamp, lastTimestamp: '2026-12-21T03:16:07.674Z',
+      apiCalls: 1, turns: [makeTurn(live.timestamp, live)],
+    } as SyncedSessionRecord
+    const parse = vi.spyOn(parser, 'parseAllSessions').mockImplementation(async () =>
+      [{ project: 'demo', projectPath: '', sessions: [currentSession] }] as unknown as Awaited<ReturnType<typeof parser.parseAllSessions>>)
+    const accounts = vi.spyOn(accountResolver, 'applyAccounts').mockImplementation(async projects => projects)
+    try {
+      const options = {
+        config: { hubs: [{ id: 'hub', name: 'Hub', url }] },
+        authStore: { version: 1 as const, tokens: { hub: { hubId: 'hub', url, deviceId: 'source', syncToken: registered.syncToken, updatedAt: '' } } },
+        device: { id: 'source', name: 'source' }, statePath: join(dir, 'state.json'),
+        mirrorStore: new MirrorStore(join(dir, 'mirror')),
+        sessions: undefined, dailyEntries: [], yieldRecords: [], optimizeFindings: [], quotaSnapshots: [], includeQuota: false,
+      }
+      expect((await syncOnce({ ...options, force: true })).ok).toBe(true)
+      expect(parse.mock.calls[0]![0]).toBeUndefined()
+      const healed = await server.store.readSessions(['source'])
+      expect(healed[0]!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey)).toEqual([
+        `opencode:${base.sessionId}:msg_296788950001`,
+      ])
+      const after = buildWidgetSnapshotV2({ sessions: healed, quotaSnapshots: [], devices: [], now: new Date('2026-12-26T16:00:00.000Z') })
+      expect(after.usage.days.find(day => day.day === '2026-12-21')?.tokens).toBe(809007)
+    } finally {
+      parse.mockRestore(); accounts.mockRestore()
     }
   })
   it('does not persist explicit date-only account projections in outgoing session or daily data', async () => {

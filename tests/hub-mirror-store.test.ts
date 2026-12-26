@@ -6,6 +6,7 @@ import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { clearMirrorSessionMemo, clipSessionToRange, dedupeCrossDeviceSessions, MirrorStore } from '../src/hub/mirror-store.js'
+import { buildWidgetSnapshotV2 } from '../src/hub/widget-snapshot-v2.js'
 import { sanitizeOutboundSession, type SyncedSessionRecord } from '../src/hub/types.js'
 
 function makeSyncedSession(overrides: Partial<SyncedSessionRecord> = {}): SyncedSessionRecord {
@@ -344,6 +345,76 @@ describe('MirrorStore & cross-device deduplication', () => {
     expect(result!.apiCalls).toBe(2)
     expect(result!.totalCostUSD).toBeCloseTo(10.25)
     expect(result!.turns[1]!.assistantCalls[0]!.costUSD).toBe(7)
+  })
+
+  it('replaces a deleted leading prefix from a newer complete revision and keeps the CLI count', async () => {
+    const seed = makeSyncedSession({ sessionId: 'ses_d6987ef44ffdtDzbbc0NV38Ixz', device: { id: 'dev-a', name: 'MacBook Pro' } })
+    const turn = seed.turns[0]!, baseCall = turn.assistantCalls[0]!
+    const call = (timestamp: string, suffix: string, inputTokens: number, cacheReadInputTokens: number, outputTokens: number, reasoningTokens: number) => ({
+      ...baseCall, provider: 'opencode', model: 'deepseek-v4.1-flash', timestamp,
+      deduplicationKey: `opencode:${seed.sessionId}:${suffix}`,
+      usage: { inputTokens, outputTokens, cacheCreationInputTokens: 0, cacheReadInputTokens, cachedInputTokens: cacheReadInputTokens, reasoningTokens, webSearchRequests: 0 },
+    })
+    // 12,634 (9,987 + 2,432 + 130 + 85) + 13,929 (269 + 12,544 + 121 + 995) = 26,563 stale prefix tokens.
+    const ghostA = call('2026-12-21T02:39:40.789Z', 'msg_2967810f2001', 9987, 2432, 130, 85)
+    const ghostB = call('2026-12-21T02:39:44.003Z', 'msg_296781d81001', 269, 12544, 121, 995)
+    const live = call('2026-12-21T02:40:11.604Z', 'msg_296788950001', 800000, 0, 9007, 0)
+    const makeTurn = (timestamp: string, c: ReturnType<typeof call>) => ({ ...turn, timestamp, assistantCalls: [c] })
+    const stale = makeSyncedSession({
+      sessionId: seed.sessionId, device: seed.device, firstTimestamp: ghostA.timestamp, lastTimestamp: '2026-12-21T03:16:07.674Z',
+      updatedAt: '2026-12-21T03:17:20.157Z', apiCalls: 3,
+      turns: [makeTurn(ghostA.timestamp, ghostA), makeTurn(ghostB.timestamp, ghostB), makeTurn(live.timestamp, live)],
+    })
+    const complete = makeSyncedSession({
+      sessionId: seed.sessionId, device: seed.device, firstTimestamp: live.timestamp, lastTimestamp: '2026-12-21T03:16:07.674Z',
+      updatedAt: '2026-12-26T15:55:00.000Z', complete: true, apiCalls: 1,
+      totalInputTokens: 800000, totalOutputTokens: 9007, totalReasoningTokens: 0,
+      totalCacheReadTokens: 0, totalCacheWriteTokens: 0,
+      turns: [makeTurn(live.timestamp, live)],
+    })
+    await store.upsertSessions('dev-a', [stale], '2026-12-21T03:17:20.157Z')
+    await store.upsertSessions('dev-a', [complete], '2026-12-26T15:55:00.000Z')
+    let [result] = await store.readSessions(['dev-a'])
+    expect(result!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey)).toEqual([`opencode:${seed.sessionId}:msg_296788950001`])
+    expect(result!.firstTimestamp).toBe(live.timestamp)
+    expect(result!.apiCalls).toBe(1)
+    // The Hub snapshot now matches the CLI's 12-21 opencode total (809,007) instead of 835,570.
+    let snapshot = buildWidgetSnapshotV2({ sessions: [result!], quotaSnapshots: [], devices: [], now: new Date('2026-12-26T16:00:00.000Z') })
+    expect(snapshot.usage.days.find(day => day.day === '2026-12-21')?.tokens).toBe(809007)
+    expect(snapshot.usage.records.filter(r => r.day === '2026-12-21' && r.agent === 'opencode').map(r => r.tokens)).toEqual([809007])
+    // Repeating the forced full push is idempotent.
+    await store.upsertSessions('dev-a', [complete], '2026-12-26T15:56:00.000Z')
+    ;[result] = await store.readSessions(['dev-a'])
+    snapshot = buildWidgetSnapshotV2({ sessions: [result!], quotaSnapshots: [], devices: [], now: new Date('2026-12-26T16:00:00.000Z') })
+    expect(result!.turns.flatMap(t => t.assistantCalls)).toHaveLength(1)
+    expect(snapshot.usage.days.find(day => day.day === '2026-12-21')?.tokens).toBe(809007)
+  })
+
+  it('keeps an older prefix when an incremental clipped suffix is pushed without the complete marker', async () => {
+    const seed = makeSyncedSession({ sessionId: 'opencode-clipped' })
+    const turn = seed.turns[0]!, baseCall = turn.assistantCalls[0]!
+    const call = (timestamp: string, suffix: string) => ({
+      ...baseCall, provider: 'opencode', model: 'deepseek-v4.1-flash', timestamp,
+      deduplicationKey: `opencode:${seed.sessionId}:${suffix}`,
+    })
+    const early = call('2026-12-21T02:39:40.789Z', 'early'), tail = call('2026-12-21T03:16:07.674Z', 'tail')
+    const makeTurn = (timestamp: string, c: ReturnType<typeof call>) => ({ ...turn, timestamp, assistantCalls: [c] })
+    const old = makeSyncedSession({
+      sessionId: seed.sessionId, firstTimestamp: early.timestamp, lastTimestamp: tail.timestamp,
+      updatedAt: '2026-12-21T03:17:20.157Z', apiCalls: 2,
+      turns: [makeTurn(early.timestamp, early), makeTurn(tail.timestamp, tail)],
+    })
+    const clipped = makeSyncedSession({
+      sessionId: seed.sessionId, firstTimestamp: tail.timestamp, lastTimestamp: tail.timestamp,
+      updatedAt: '2026-12-26T15:55:00.000Z', apiCalls: 1,
+      turns: [makeTurn(tail.timestamp, tail)],
+    })
+    await store.upsertSessions('dev-a', [old], '2026-12-21T03:17:20.157Z')
+    await store.upsertSessions('dev-a', [clipped], '2026-12-26T15:55:00.000Z')
+    const [result] = await store.readSessions(['dev-a'])
+    expect(result!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey)).toEqual([
+      `opencode:${seed.sessionId}:early`, `opencode:${seed.sessionId}:tail`,
+    ])
   })
 
   it('replaces calls deleted from a newer complete revision and appends its late tail', async () => {
