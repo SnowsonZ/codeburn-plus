@@ -24,6 +24,8 @@ struct SnapshotValidationTest {
         let compactGrid = QuotaGridMetrics(height: 77, large: false, accountRows: 2, modelRows: 3, hasAntigravity: true)
         precondition(compactGrid.modelLimit == 3)
         precondition(5 * compactGrid.rowHeight + compactGrid.dividerHeight + 6 * compactGrid.spacing + compactGrid.headingHeight <= 77)
+        precondition(Agent.hermes.rawValue == "hermes")
+        precondition(Agent.hermes.fallbackSymbol == "bird")
 
         let timestamp = "2026-11-20T16:00:00.000Z"
         let ids = ["codex", "zcode", "antigravity", "opencode"]

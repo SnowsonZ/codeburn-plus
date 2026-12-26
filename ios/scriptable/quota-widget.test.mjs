@@ -538,6 +538,61 @@ test('today widget ranks Hermes with every other agent and renders only the top 
   assert.equal(seen.some(row => row.id === 'codex'), false)
 })
 
+test('Hermes today rows prefer settings.icons.hermes and keep the bird symbol fallback', () => {
+  const iconSource = script.slice(script.indexOf('function icon('), script.indexOf('const quotaProviderAxis'))
+  const todaySource = script.slice(script.indexOf('function todayPanel('), script.indexOf('function sleeveImage('))
+  function render(settings) {
+    const images = []
+    const symbols = []
+    const views = []
+    class FakeData {
+      constructor(base64) { this.base64 = base64 }
+    }
+    class Size {
+      constructor(width, height) { this.width = width; this.height = height }
+    }
+    function node() { return { children: [], addSpacer() {} } }
+    function slot(parent, width, height) {
+      const ticker = { width, height, children: [], addSpacer() {},
+        addImage(image) {
+          const view = { image, imageSize: null, tintColor: null }
+          this.children.push(view)
+          views.push(view)
+          return view
+        },
+      }
+      parent.children.push(ticker)
+      return ticker
+    }
+    const { todayPanel } = runInNewContext(iconSource + todaySource + '; ({ todayPanel })', {
+      settings, agentIds, Size,
+      palette: { primary: 'primary', secondary: 'secondary' },
+      Data: { fromBase64String: value => new FakeData(value) },
+      Image: { fromData: data => { images.push(data); return { kind: 'image' } } },
+      SFSymbol: { named: name => { symbols.push(name); return { image: { kind: 'symbol', name } } } },
+      sum: values => values.reduce((total, value) => total + value, 0),
+      tokenTotal() {},
+      tokenAmount() {},
+      horizontal(parent) { const row = node(); parent.children.push(row); return row },
+      slot,
+    })
+    todayPanel(node(), { agents: [{ id: 'hermes', tokens: 900 }] }, 'medium', 200)
+    return { images, symbols, views }
+  }
+
+  const withIcon = render({ icons: { hermes: 'aGVybWVz' } })
+  assert.deepEqual(withIcon.images.map(image => image.base64), ['aGVybWVz'])
+  assert.deepEqual(withIcon.symbols, [])
+  assert.equal(withIcon.views.length, 1)
+  assert.equal(withIcon.views[0].imageSize.width, 9)
+  assert.equal(withIcon.views[0].tintColor, 'primary')
+
+  const withoutIcon = render({ icons: {} })
+  assert.equal(withoutIcon.images.length, 0)
+  assert.deepEqual(withoutIcon.symbols, ['bird'])
+  assert.equal(withoutIcon.views[0].image.name, 'bird')
+})
+
 test('install-mac.mjs rejects --remote-hub when neither --access-key nor --key-file is provided', async () => {
   const { execFileSync } = await import('node:child_process')
   const { fileURLToPath } = await import('node:url')

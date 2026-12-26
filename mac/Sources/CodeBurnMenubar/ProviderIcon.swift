@@ -30,6 +30,7 @@ enum ProviderIconCache {
         "grokbot": "grok",
         "googlegemini": "gemini",
         "moonshot": "kimi",
+        "hermes": "hermes",
     ]
 
     /// Names already shipped by CodeBurn. These are retained behind the SVGs

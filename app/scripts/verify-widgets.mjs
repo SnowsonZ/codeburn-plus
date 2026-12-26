@@ -35,6 +35,8 @@ if (extensionId !== 'local.codeburn.bigmodel.widgets') fail(`unexpected widget b
 const hostBuild = plist(hostInfo, 'CFBundleVersion')
 const extensionBuild = plist(extensionInfo, 'CFBundleVersion')
 if (hostBuild !== extensionBuild) fail(`host build ${hostBuild} != widget build ${extensionBuild}`)
+const hermesIcon = path.join(extension, 'Contents', 'Resources', 'provider-hermes.svg')
+if (!existsSync(hermesIcon)) fail(`missing Hermes provider icon in widget extension: ${hermesIcon}`)
 
 try {
   execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', application], { stdio: 'inherit' })

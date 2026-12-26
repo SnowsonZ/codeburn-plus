@@ -36,7 +36,19 @@ struct ProviderIconTests {
             ProviderIconCache.ResourceCandidate(name: "provider-antigravity", fileExtension: "svg"),
             ProviderIconCache.ResourceCandidate(name: "antigravity", fileExtension: "png"),
         ])
+        #expect(ProviderIconCache.resourceCandidates(for: "hermes") == [
+            ProviderIconCache.ResourceCandidate(name: "provider-hermes", fileExtension: "svg"),
+        ])
         #expect(ProviderIconCache.resourceCandidates(for: "provider-without-artwork").isEmpty)
+    }
+
+    @MainActor
+    @Test("Hermes resolves its official bundled vector")
+    func hermesVectorLoads() throws {
+        let candidates = ProviderIconCache.resourceCandidates(for: "hermes")
+        let candidate = try #require(candidates.first)
+        #expect(candidate.fileExtension == "svg")
+        #expect(resourceLoads(candidate))
     }
 
     @MainActor
