@@ -263,6 +263,7 @@ async function readMirrorOverlay(mirrorsDir: string, windowDaySet: Set<string>, 
   const accounts: WidgetAccountMeta[] = []
   const records: WidgetUsageRecord[] = []
   const quotaEntries: WidgetQuotaEntry[] = []
+  const sessionShardMonths = new Map<string, Set<string>>()
   let hasSessionShards = false
 
   try {
@@ -295,7 +296,11 @@ async function readMirrorOverlay(mirrorsDir: string, windowDaySet: Set<string>, 
     signal.throwIfAborted()
     try {
       const names = await readdir(path.join(devDir, 'sessions'))
-      if (names.some(name => /^\d{4}-\d{2}\.json$/.test(name))) hasSessionShards = true
+      const months = new Set(names.filter(name => /^\d{4}-\d{2}\.json$/.test(name)).map(name => name.slice(0, 7)))
+      if (months.size > 0) {
+        sessionShardMonths.set(deviceId, months)
+        hasSessionShards = true
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
@@ -423,38 +428,23 @@ async function readMirrorOverlay(mirrorsDir: string, windowDaySet: Set<string>, 
       }
       liveRecords.push(row as WidgetUsageRecord)
     }
+    // Session shards are authoritative for every window day whose month has a
+    // shard: live records were rebuilt from those shards, so a missing cell
+    // means zero usage there. daily.json only backs days without a shard month
+    // (or devices with no shards), and a live cell always supersedes its daily
+    // counterpart. This keeps stale daily totals from outranking sessions.
     const cell = (record: WidgetUsageRecord) => `${record.day}\u0000${record.deviceId}\u0000${record.agent}`
-    const totals = (rows: WidgetUsageRecord[]) => {
-      const map = new Map<string, number>()
-      for (const row of rows) map.set(cell(row), (map.get(cell(row)) ?? 0) + row.tokens)
-      return map
-    }
-    const dailyTotals = totals(records)
-    const liveTotals = totals(liveRecords)
-    const namedTotals = (rows: WidgetUsageRecord[]) => {
-      const map = new Map<string, number>()
-      for (const row of rows) if (row.accountId !== 'unattributed') {
-        const key = `${cell(row)}\u0000${row.accountId}`
-        map.set(key, (map.get(key) ?? 0) + row.tokens)
-      }
-      return map
-    }
-    const dailyNamed = namedTotals(records)
-    const liveNamed = namedTotals(liveRecords)
-    const useLive = new Set([...liveTotals].filter(([key, total]) =>
-      total >= (dailyTotals.get(key) ?? 0) &&
-      [...dailyNamed].every(([accountKey, amount]) => !accountKey.startsWith(`${key}\u0000`) || (liveNamed.get(accountKey) ?? 0) >= amount),
-    ).map(([key]) => key))
+    const liveCells = new Set(liveRecords.map(cell))
+    const shardCovered = (record: WidgetUsageRecord) =>
+      sessionShardMonths.get(record.deviceId)?.has(record.day.slice(0, 7)) ?? false
     for (let i = records.length - 1; i >= 0; i--) {
       const row = records[i]!
-      if (useLive.has(cell(row))) records.splice(i, 1)
+      if (shardCovered(row) || liveCells.has(cell(row))) records.splice(i, 1)
     }
     for (const row of liveRecords) {
-      if (useLive.has(cell(row))) {
-        records.push(row)
-        if (row.accountId !== 'unattributed' && !accounts.some(account => account.id === row.accountId && account.provider === row.agent)) {
-          accounts.push({ id: row.accountId, provider: row.agent, label: row.accountId })
-        }
+      records.push(row)
+      if (row.accountId !== 'unattributed' && !accounts.some(account => account.id === row.accountId && account.provider === row.agent)) {
+        accounts.push({ id: row.accountId, provider: row.agent, label: row.accountId })
       }
     }
   }

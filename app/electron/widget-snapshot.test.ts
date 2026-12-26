@@ -429,29 +429,50 @@ it('includes Hermes usage from local reports and mirrored daily entries without 
   }
 })
 
-it('selects the larger daily or live source per device and provider, preferring live on ties', async () => {
+it('uses mirrored session shards over a larger stale daily cell and keeps daily only as uncovered fallback', async () => {
   const { writeFile } = await import('node:fs/promises')
   const home = await mkdtemp(path.join(os.tmpdir(), 'codeburn-widget-live-'))
   const mirrorsDir = path.join(home, '.cache', 'codeburn', 'mirrors')
   const container = path.join(home, 'Library', 'Containers', WIDGET_EXTENSION_ID, 'Data')
   const destination = path.join(container, 'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
   const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(v => String(v).padStart(2, '0')).join('-')
-  await mkdir(container, { recursive: true })
-  for (const device of ['live', 'sealed', 'tie', 'protected']) await mkdir(path.join(mirrorsDir, device, 'sessions'), { recursive: true })
-  await writeFile(path.join(mirrorsDir, 'live', 'sessions', '2026-10.json'), '[]')
-  await writeFile(path.join(mirrorsDir, 'live', 'daily.json'), JSON.stringify([{ date: today, providers: { codex: { inputTokens: 9, outputTokens: 1 }, zcode: { inputTokens: 50, outputTokens: 0 } } }]))
-  await writeFile(path.join(mirrorsDir, 'sealed', 'daily.json'), JSON.stringify([{ date: today, providers: { codex: { inputTokens: 99, outputTokens: 1 } } }, { date: '2026-11-19', providers: { codex: { inputTokens: 199, outputTokens: 1 } } }]))
-  await writeFile(path.join(mirrorsDir, 'tie', 'daily.json'), JSON.stringify([{ date: today, providers: { codex: { inputTokens: 30, outputTokens: 5 } } }]))
-  await writeFile(path.join(mirrorsDir, 'protected', 'daily.json'), JSON.stringify([{ date: today, byAccount: { known: { providers: { codex: { inputTokens: 30, outputTokens: 5 } } } } }]))
   const yesterday = '2026-11-19'
+  await mkdir(container, { recursive: true })
+  await mkdir(path.join(mirrorsDir, 'covered', 'sessions'), { recursive: true })
+  await mkdir(path.join(mirrorsDir, 'partial', 'sessions'), { recursive: true })
+  await mkdir(path.join(mirrorsDir, 'sealed', 'sessions'), { recursive: true })
+  // covered: session shard for the window month; partial: shard only for an older month; sealed: no shard file.
+  await writeFile(path.join(mirrorsDir, 'covered', 'sessions', '2026-11.json'), '[]')
+  await writeFile(path.join(mirrorsDir, 'partial', 'sessions', '2026-10.json'), '[]')
+  await writeFile(path.join(mirrorsDir, 'covered', 'daily.json'), JSON.stringify([
+    { date: yesterday, providers: {
+      antigravity: { inputTokens: 900, outputTokens: 99 },
+      opencode: { inputTokens: 800, outputTokens: 80 },
+      zcode: { inputTokens: 50, outputTokens: 0 },
+    } },
+    { date: today, providers: { opencode: { inputTokens: 500, outputTokens: 20 } } },
+  ]))
+  await writeFile(path.join(mirrorsDir, 'partial', 'daily.json'), JSON.stringify([
+    { date: yesterday, providers: {
+      codex: { inputTokens: 100, outputTokens: 20 },
+      zcode: { inputTokens: 50, outputTokens: 0 },
+    } },
+  ]))
+  await writeFile(path.join(mirrorsDir, 'sealed', 'daily.json'), JSON.stringify([
+    { date: yesterday, providers: {
+      codex: { inputTokens: 100, outputTokens: 20 },
+      zcode: { inputTokens: 50, outputTokens: 0 },
+    } },
+  ]))
   const readUsage = vi.fn(async (args: string[]) => args[0] === '_widget-mirror-today'
     ? { day: today, records: [
-      { day: yesterday, deviceId: 'live', accountId: 'account', agent: 'codex', input: 90, cached: 50, tokens: 100 },
-      { day: yesterday, deviceId: 'sealed', accountId: 'account', agent: 'codex', input: 30, cached: 20, tokens: 35 },
-      { day: today, deviceId: 'live', accountId: 'account', agent: 'codex', input: 30, cached: 20, tokens: 35 },
-      { day: today, deviceId: 'sealed', accountId: 'account', agent: 'codex', input: 30, cached: 20, tokens: 35 },
-      { day: today, deviceId: 'tie', accountId: 'account', agent: 'codex', input: 30, cached: 20, tokens: 35 },
-      { day: today, deviceId: 'protected', accountId: 'unattributed', agent: 'codex', input: 30, cached: 0, tokens: 35 },
+      // covered live records are smaller than stale daily totals; covered daily is discarded.
+      { day: yesterday, deviceId: 'covered', accountId: 'acct', agent: 'opencode', input: 110, cached: 40, tokens: 130 },
+      { day: yesterday, deviceId: 'covered', accountId: 'acct', agent: 'antigravity', input: 200, cached: 0, tokens: 210 },
+      { day: today, deviceId: 'covered', accountId: 'acct', agent: 'opencode', input: 300, cached: 100, tokens: 301 },
+      // partial has no shard for the window month: its live cell still overrides the same daily cell,
+      // while its daily-only zcode cell remains as fallback.
+      { day: yesterday, deviceId: 'partial', accountId: 'acct', agent: 'codex', input: 30, cached: 20, tokens: 35 },
     ] }
     : report())
   const readQuota = vi.fn(async () => WIDGET_QUOTA_AGENTS.map(provider => ({ provider, connection: 'connected' as const,
@@ -461,15 +482,21 @@ it('selects the larger daily or live source per device and provider, preferring 
     await vi.waitFor(async () => {
       const snapshot = JSON.parse(await readFile(destination, 'utf8'))
       expect(snapshot.usage.records).toEqual(expect.arrayContaining([
-        { day: yesterday, deviceId: 'live', accountId: 'account', agent: 'codex', input: 90, cached: 50, tokens: 100 },
-        { day: yesterday, deviceId: 'sealed', accountId: 'unattributed', agent: 'codex', input: 199, cached: 0, tokens: 200 },
-        { day: today, deviceId: 'live', accountId: 'account', agent: 'codex', input: 30, cached: 20, tokens: 35 },
-        { day: today, deviceId: 'live', accountId: 'unattributed', agent: 'zcode', input: 50, cached: 0, tokens: 50 },
-        { day: today, deviceId: 'sealed', accountId: 'unattributed', agent: 'codex', input: 99, cached: 0, tokens: 100 },
-        { day: today, deviceId: 'tie', accountId: 'account', agent: 'codex', input: 30, cached: 20, tokens: 35 },
-        { day: today, deviceId: 'protected', accountId: 'known', agent: 'codex', input: 30, cached: 0, tokens: 35 },
+        { day: yesterday, deviceId: 'covered', accountId: 'acct', agent: 'opencode', input: 110, cached: 40, tokens: 130 },
+        { day: yesterday, deviceId: 'covered', accountId: 'acct', agent: 'antigravity', input: 200, cached: 0, tokens: 210 },
+        { day: today, deviceId: 'covered', accountId: 'acct', agent: 'opencode', input: 300, cached: 100, tokens: 301 },
+        { day: yesterday, deviceId: 'partial', accountId: 'acct', agent: 'codex', input: 30, cached: 20, tokens: 35 },
+        { day: yesterday, deviceId: 'partial', accountId: 'unattributed', agent: 'zcode', input: 50, cached: 0, tokens: 50 },
+        { day: yesterday, deviceId: 'sealed', accountId: 'unattributed', agent: 'codex', input: 100, cached: 0, tokens: 120 },
+        { day: yesterday, deviceId: 'sealed', accountId: 'unattributed', agent: 'zcode', input: 50, cached: 0, tokens: 50 },
       ]))
-      expect(snapshot.usage.records.filter((r: { deviceId: string }) => r.deviceId === 'sealed')).toHaveLength(2)
+      expect(snapshot.usage.records.filter((r: { deviceId: string }) => r.deviceId === 'covered')).toHaveLength(3)
+      expect(snapshot.usage.records.some((r: { deviceId: string; agent: string }) =>
+        r.deviceId === 'covered' && r.agent === 'zcode')).toBe(false)
+      expect(snapshot.usage.records.find((r: { deviceId: string; agent: string; day: string }) =>
+        r.deviceId === 'partial' && r.agent === 'codex' && r.day === yesterday)?.tokens).toBe(35)
+      expect(snapshot.usage.days.find((d: { day: string }) => d.day === yesterday)?.tokens).toBe(595)
+      expect(snapshot.usage.days.at(-1)).toEqual({ day: today, tokens: 301 })
     })
   } finally {
     stop()
