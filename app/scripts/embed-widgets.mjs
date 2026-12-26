@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url'
 
 const appDir = fileURLToPath(new URL('..', import.meta.url))
 const sources = path.join(appDir, '..', 'mac', 'Widgets')
-const application = path.join(appDir, 'release-widgets', 'mac-arm64', 'CodeBurn.app')
+const targetArg = process.argv[2] || 'release-widgets/mac-arm64/CodeBurn.app'
+const application = path.resolve(appDir, targetArg)
 const hostInfo = path.join(application, 'Contents', 'Info.plist')
 const pluginDir = path.join(application, 'Contents', 'PlugIns')
 const name = 'CodeBurnWidgets'
@@ -45,6 +46,7 @@ try {
     path.join(appDir, 'build', 'entitlements.mac.plist'), application,
   ])
   run('/usr/bin/codesign', ['--verify', '--deep', '--strict', application])
+  run(process.execPath, [path.join(appDir, 'scripts', 'verify-widgets.mjs'), application])
   console.log(application)
 } finally {
   rmSync(temp, { recursive: true, force: true })

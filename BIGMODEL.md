@@ -18,6 +18,8 @@ npm --prefix app ci
 npm --prefix app run package:bigmodel
 ```
 
+`package:bigmodel` 默认会调用 `app/scripts/embed-widgets.mjs` 把 `CodeBurnWidgets.appex` 嵌入 `app/release/mac-arm64/CodeBurn.app` 并用 `app/scripts/verify-widgets.mjs` 校验（缺扩展、bundle id 不符或签名失败会直接让打包失败）。不要绕过脚本直接用 electron-builder 产物替换 `~/Applications/CodeBurn.app`；替换安装前可用 `node app/scripts/verify-widgets.mjs <CodeBurn.app 路径>` 复核，安装后确认 `pluginkit -m -A -D | grep codeburn` 有注册。
+
 [BigModel 配额接口说明](https://github.com/zai-org/ZCode/blob/fec975905a2abd4c07e35c40d51fa097a2258ec9/docs/bigmodel-coding-plan-usage-quota.md)
 
 ## macOS 桌面小组件
@@ -36,7 +38,7 @@ Antigravity 套餐规格只通过官方文档化的 `agy` CLI 自定义 `statusL
 npm --prefix app run package:widgets
 ```
 
-产物为 `app/release-widgets/mac-arm64/CodeBurn.app`。
+产物为 `app/release-widgets/mac-arm64/CodeBurn.app`。`npm --prefix app run package:bigmodel` 的产物 `app/release/mac-arm64/CodeBurn.app` 同样默认嵌入并校验该扩展；两条命令都是带小组件的安全构建路径，`verify:widgets` 可用于复核任意 `CodeBurn.app` 路径。
 
 ## iPhone 小组件
 
