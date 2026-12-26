@@ -17,7 +17,6 @@ import { spawn, spawnSync } from 'child_process'
 import { tmpdir } from 'os'
 import { delimiter, join } from 'path'
 
-import { acquireCacheRefreshLock } from '../src/cache-refresh-lock.js'
 import { loadStatusSnapshot, saveStatusSnapshot } from '../src/session-cache.js'
 import { noonTz } from './fixtures/clock.js'
 
@@ -169,15 +168,18 @@ describe('load-time re-validation mirrors the save gate', () => {
 })
 
 // Post-merge review of PR #999: a `status --format menubar-json --no-optimize`
-// poll that runs while ANOTHER process holds `session-refresh.lock` parses
-// read-only and serves a degraded corpus (payload.stale === true), and a later
-// in-process parse — the payload builder's own history re-parse, running after
-// the holder releases — flips the module-level hydration global back to
-// complete before the save point. A save gate consulting only that global
-// persists the under-reported payload under the CURRENT corpus fingerprint,
-// poisoning every future poll. These cases spawn the real CLI; each one does
-// genuine parse work plus a lock-hold window, so they get the same generous
-// timeout as the CLI-spawning suites.
+// poll that cannot acquire `session-refresh.lock` parses read-only and serves a
+// degraded corpus (payload.stale === true). A later in-process parse — the
+// payload builder's own history re-parse — can flip the module-level hydration
+// global back to complete before the save point, so the save gate must also
+// check the payload's own degraded markers. These cases spawn the real CLI and
+// get the same generous timeout as the CLI-spawning suites.
+//
+// Since 9a81fd2f, an unattended parse that observes `completed-by-other` retries
+// up to twice when hydration is incomplete, so a briefly-held lock now ends in
+// a clean retry instead of a degraded payload. Force the read-only path
+// deterministically with a directory at the lock path (`unavailable`) rather
+// than racing when the holder releases.
 vi.setConfig({ testTimeout: 120_000 })
 
 const SNAPSHOT_FILE_RE = /^status-snapshot\.[0-9a-f]+\.json$/
@@ -247,8 +249,6 @@ function assistantLine(sessionId: string, timestamp: string, messageId: string):
   })
 }
 
-const delay = (ms: number): Promise<void> => new Promise(resolve => { setTimeout(resolve, ms) })
-
 describe('degraded read-only parse is never persisted as a status snapshot', () => {
   it('writes no snapshot for a lock-degraded poll, then resumes persisting on the clean pass', async () => {
     const home = await mkdtemp(join(tmpdir(), 'codeburn-snapshot-degraded-'))
@@ -284,9 +284,7 @@ describe('degraded read-only parse is never persisted as a status snapshot', () 
       // and persists the corpus but never reads or writes the status snapshot
       // (main.ts: useSnapshot = !optimize). Also discovers the config-source
       // id the scoped queries below select.
-      const warmStart = Date.now()
       const warm = runCli(['status', '--format', 'menubar-json', '--period', 'today', '--provider', 'all'], home, env)
-      const warmElapsedMs = Date.now() - warmStart
       expect(warm.status, `stderr: ${warm.stderr}`).toBe(0)
       const warmPayload = JSON.parse(warm.stdout) as {
         current: { calls: number }
@@ -311,37 +309,22 @@ describe('degraded read-only parse is never persisted as a status snapshot', () 
         '--no-optimize',
       ]
 
-      // A live, heartbeating owner holding the refresh lock, exactly as in
-      // cache-refresh-lock.test.ts: the pid answers signal 0 and the mtime
-      // stays fresh, so the child's primary parse can neither acquire nor
-      // take over — it parks in the wait loop.
-      const held = await acquireCacheRefreshLock({ cacheDir })
-      expect(held.outcome).toBe('acquired')
-      if (held.outcome !== 'acquired') return
-
+      // An unavailable lock (a directory at the lock path) forces the
+      // deterministic read-only path: the primary parse cannot acquire the
+      // lock, so it must serve the warm cache without w2 and flag stale.
+      const lockPath = join(cacheDir, 'session-refresh.lock')
+      await mkdir(lockPath)
       let degraded
       try {
-        const running = runCliAsync(args, home, env)
-        // Release only once the child is certainly parked in its lock wait:
-        // the warm run just did the same startup (tsx boot, pricing load,
-        // corpus fingerprint) the child repeats before it ever touches the
-        // lock, so its acquire attempt lands well inside this window.
-        // Releasing earlier would let that FIRST acquire succeed and turn
-        // this into a clean run; releasing is what reports
-        // 'completed-by-other' and sends the primary parse down the read-only
-        // path while leaving the lock free for the payload builder's later
-        // history re-parse — the exact PR #999 sequence.
-        await delay(warmElapsedMs + 1_500)
-        await held.handle.release()
-        degraded = await running
+        degraded = await runCliAsync(args, home, env)
       } finally {
-        await held.handle.release()
+        await rm(lockPath, { recursive: true, force: true })
       }
 
       expect(degraded.status, `stderr: ${degraded.stderr}`).toBe(0)
       const degradedPayload = JSON.parse(degraded.stdout) as { stale?: boolean, current: { calls: number } }
-      // The primary parse went read-only behind the held lock and served the
-      // warm cache: w2 is missing from the totals and the payload says so.
+      // The primary parse went read-only because the lock was unavailable and
+      // served the warm cache: w2 is missing from the totals and stale is set.
       expect(degradedPayload.stale).toBe(true)
       expect(degradedPayload.current.calls).toBe(1)
       // The gate: no snapshot may be persisted from this degraded payload,
