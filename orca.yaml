@@ -1,0 +1,5 @@
+# Only core CLI/test dependencies; dashboard, desktop and widgets are task-specific.
+scripts:
+  setup: |
+    npm ci --no-audit --no-fund
+setupAgentStartupPolicy: wait-for-setup
