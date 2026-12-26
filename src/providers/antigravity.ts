@@ -1,4 +1,4 @@
-import { createReadStream } from 'fs'
+import { createReadStream, readdirSync } from 'fs'
 import { readdir, readFile, mkdir, stat, open, rename, unlink } from 'fs/promises'
 import { createInterface } from 'readline'
 import { execFile } from 'child_process'
@@ -24,7 +24,7 @@ type AntigravityConversationRoot = {
 // the current home directory (env overrides in tests, and any runtime change).
 function conversationRoots(): readonly AntigravityConversationRoot[] {
   const home = homedir()
-  return [
+  const roots: AntigravityConversationRoot[] = [
     {
       dir: join(home, '.gemini', 'antigravity', 'conversations'),
       project: 'antigravity',
@@ -51,6 +51,32 @@ function conversationRoots(): readonly AntigravityConversationRoot[] {
       extensions: ['.pb'],
     },
   ]
+  // ORCA launches agy through ACP with a per-profile --app-data-dir under its
+  // own Application Support directory, so those conversation databases never
+  // land in ~/.gemini. Scan every ORCA agy profile alongside the default roots.
+  const orcaRoot = join(home, 'Library', 'Application Support', 'orca', 'agy-sessions')
+  let profiles: string[] = []
+  try {
+    profiles = readdirSync(orcaRoot, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+      .sort()
+  } catch { /* ORCA not installed or no agy session profiles */ }
+  for (const profile of profiles) {
+    roots.push(
+      {
+        dir: join(orcaRoot, profile, 'conversations'),
+        project: 'antigravity-cli',
+        extensions: ['.pb', '.db'],
+      },
+      {
+        dir: join(orcaRoot, profile, 'implicit'),
+        project: 'antigravity-cli',
+        extensions: ['.pb'],
+      },
+    )
+  }
+  return roots
 }
 const CACHE_VERSION = 11
 export const ANTIGRAVITY_CACHE_VERSION = CACHE_VERSION

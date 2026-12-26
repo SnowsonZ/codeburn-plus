@@ -358,6 +358,40 @@ describe('antigravity provider helpers', () => {
     await rm(tempHome, { recursive: true, force: true })
   })
 
+  it('discovers ORCA agy-sessions conversation and implicit files', async () => {
+    const tempHome = await mkdtemp(join(tmpdir(), 'codeburn-home-'))
+    const previousHome = process.env['HOME']
+    const previousUserProfile = process.env['USERPROFILE']
+    const conversationsDir = join(tempHome, 'Library', 'Application Support', 'orca', 'agy-sessions', 'profile-1', 'conversations')
+    const implicitDir = join(tempHome, 'Library', 'Application Support', 'orca', 'agy-sessions', 'profile-1', 'implicit')
+
+    try {
+      process.env['HOME'] = tempHome
+      process.env['USERPROFILE'] = tempHome
+      await mkdir(conversationsDir, { recursive: true })
+      await mkdir(implicitDir, { recursive: true })
+      await writeFile(join(conversationsDir, 'orca-session.db'), '')
+      await writeFile(join(implicitDir, 'orca-implicit.pb'), '')
+      await writeFile(join(conversationsDir, 'orca-session.db-wal'), '')
+      await mkdir(join(conversationsDir, 'nested.db'))
+
+      const sources = await discoverAntigravitySessionSources()
+      const orcaSources = sources.filter(source => source.path.startsWith(join(tempHome, 'Library', 'Application Support', 'orca')))
+      expect(orcaSources).toEqual([
+        { path: join(conversationsDir, 'orca-session.db'), project: 'antigravity-cli', provider: 'antigravity' },
+        { path: join(implicitDir, 'orca-implicit.pb'), project: 'antigravity-cli', provider: 'antigravity' },
+      ])
+      const roots = await createAntigravityProvider().probeRoots!()
+      expect(roots.map(root => root.path)).toEqual(expect.arrayContaining([conversationsDir, implicitDir]))
+    } finally {
+      if (previousHome === undefined) delete process.env['HOME']
+      else process.env['HOME'] = previousHome
+      if (previousUserProfile === undefined) delete process.env['USERPROFILE']
+      else process.env['USERPROFILE'] = previousUserProfile
+      await rm(tempHome, { recursive: true, force: true })
+    }
+  })
+
   it('displays Gemini 3.5 Flash thinking variants as the base model', () => {
     const provider = createAntigravityProvider()
 
