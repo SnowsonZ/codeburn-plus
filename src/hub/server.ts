@@ -13,7 +13,7 @@ import { antigravityFallbackId } from '../account-resolver.js'
 import { loadSingleAccountPolicy } from '../single-account-policy.js'
 import { loadOrCreateIdentity, type Identity } from '../sharing/identity.js'
 import { MirrorStore, validateDeviceId } from './mirror-store.js'
-import { dedupeQuotaSnapshots } from './quota-dedup.js'
+import { dedupeQuotaSnapshots, isQuotaSnapshotVisible } from './quota-dedup.js'
 import {
   redactSensitiveText,
   sanitizeAccountRef,
@@ -601,6 +601,7 @@ export class HubServer {
         ])
         const config = await readConfig().catch(() => ({}))
         let merged = dedupeQuotaSnapshots(projectAntigravityQuota([...mirrored, ...localExtra], config))
+          .filter(q => isQuotaSnapshotVisible(q, Date.now()))
         if (deviceParam && deviceParam !== 'all') {
           const allowed = new Set(deviceParam.split(',').map(s => s.trim()).filter(Boolean))
           merged = merged.filter(q =>

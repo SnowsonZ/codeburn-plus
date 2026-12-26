@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { dedupeQuotaSnapshots } from '../src/hub/quota-dedup.js'
+import { QUOTA_STALE_MAX_AGE_MS, dedupeQuotaSnapshots } from '../src/hub/quota-dedup.js'
 import type { QuotaSnapshotRecord } from '../src/hub/types.js'
 import { buildWidgetSnapshotV2, filterWidgetSnapshotV2, projectWidgetSnapshotForClientVersion, WIDGET_AGENTS } from '../src/hub/widget-snapshot-v2.js'
 
@@ -24,6 +24,65 @@ describe('quota fraction overage', () => {
   it('clamps a marked 125% fraction without treating it as a legacy percentage', () => {
     const result = buildWidgetSnapshotV2({ sessions: [], devices: [], quotaSnapshots: [snap({ percentUnit: 'fraction', primary: { label: '5h', percent: 1.25, resetsAt: null } })] })
     expect(result.quota.entries[0]!.windows[0]!.percent).toBe(1)
+  })
+})
+
+describe('stale widget quota validity', () => {
+  it('drops an old stale provider and keeps a recent transient failure across v3/v2/v1', () => {
+    const now = new Date('2026-12-26T16:00:00.000Z')
+    const staleZcode = snap({
+      provider: 'zcode', accountId: 'zcode-unidentified-907a2661667a', accountLabel: 'ZCode',
+      connection: 'stale', stale: true,
+      primary: { label: '5-hour', percent: 0, resetsAt: null },
+      details: [
+        { label: '5-hour', percent: 0, resetsAt: null },
+        { label: 'Weekly', percent: 0.07, resetsAt: '2026-12-22T13:09:27.983Z' },
+      ],
+      updatedAt: '2026-12-20T12:45:08.386Z',
+    })
+    const recentStale = snap({
+      provider: 'antigravity', accountId: 'antigravity-aaaaaaaaaaaa', connection: 'stale', stale: true,
+      primary: { label: '5h', percent: 0.2, resetsAt: null },
+      updatedAt: new Date(now.getTime() - 60 * 60 * 1000).toISOString(),
+    })
+    const freshCodex = snap({ updatedAt: now.toISOString() })
+    const staleHermes = snap({
+      provider: 'hermes', accountId: 'hermes-aaaaaaaaaaaa', connection: 'stale', stale: true,
+      primary: { label: 'Weekly', percent: 0.5, resetsAt: null }, updatedAt: now.toISOString(),
+    })
+    const snapshot = buildWidgetSnapshotV2({
+      sessions: [], devices: [], quotaSnapshots: [staleZcode, recentStale, freshCodex, staleHermes], now,
+    })
+    expect(snapshot.quota.entries.map(entry => entry.agent).sort()).toEqual(['antigravity', 'codex'])
+    expect(snapshot.quota.agents.map(agent => agent.id).sort()).toEqual(['antigravity', 'codex'])
+    expect(snapshot.quota.agents.find(agent => agent.id === 'antigravity')?.stale).toBe(true)
+    expect(snapshot.quota.entries.some(entry => entry.agent === 'zcode')).toBe(false)
+    expect(snapshot.quota.entries.some(entry => entry.agent === 'hermes')).toBe(false)
+    for (const version of [3, 2, 1]) {
+      const projected = projectWidgetSnapshotForClientVersion(snapshot, version)
+      expect(projected.quota.entries.some(entry => entry.agent === 'zcode')).toBe(false)
+      expect(projected.quota.agents.some(agent => agent.id === 'zcode')).toBe(false)
+      expect(projected.quota.entries.some(entry => entry.agent === 'hermes')).toBe(false)
+      expect(projected.quota.agents.some(agent => agent.id === 'hermes')).toBe(false)
+    }
+  })
+
+  it('keeps stale quota through the one-day boundary and drops it beyond', () => {
+    const now = new Date('2026-12-26T16:00:00.000Z')
+    const at = (ageMs: number) => snap({
+      provider: 'zcode', accountId: 'zcode-unidentified-907a2661667a', connection: 'stale', stale: true,
+      primary: { label: '5-hour', percent: 0.2, resetsAt: null },
+      updatedAt: new Date(now.getTime() - ageMs).toISOString(),
+    })
+    const boundary = buildWidgetSnapshotV2({
+      sessions: [], devices: [], quotaSnapshots: [at(QUOTA_STALE_MAX_AGE_MS)], now,
+    })
+    expect(boundary.quota.entries.map(entry => entry.agent)).toEqual(['zcode'])
+    const expired = buildWidgetSnapshotV2({
+      sessions: [], devices: [], quotaSnapshots: [at(QUOTA_STALE_MAX_AGE_MS + 1)], now,
+    })
+    expect(expired.quota.entries).toEqual([])
+    expect(expired.quota.agents).toEqual([])
   })
 })
 

@@ -1,7 +1,7 @@
 import { inferSessionProvider } from '../session-output.js'
 import { billableOutputTokens } from '../models.js'
 import type { SessionSummary } from '../types.js'
-import { dedupeQuotaSnapshots } from './quota-dedup.js'
+import { dedupeQuotaSnapshots, isQuotaSnapshotVisible } from './quota-dedup.js'
 import type { DeviceRegistration, QuotaSnapshotRecord, WidgetQuotaEntry } from './types.js'
 
 export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity', 'opencode', 'hermes'] as const
@@ -195,7 +195,9 @@ export function buildWidgetSnapshotV2(params: {
   }
 
   // Hermes has no quota provider; keep it out of quota entries while still counting its usage.
-  const dedupedQuota = dedupeQuotaSnapshots(params.quotaSnapshots).filter(q => isWidgetAgent(q.provider) && isQuotaWidgetAgent(q.provider))
+  const nowMs = now.getTime()
+  const dedupedQuota = dedupeQuotaSnapshots(params.quotaSnapshots).filter(q =>
+    isWidgetAgent(q.provider) && isQuotaWidgetAgent(q.provider) && isQuotaSnapshotVisible(q, nowMs))
   const entries: WidgetQuotaEntry[] = dedupedQuota.map(q => {
     const agent = q.provider as WidgetQuotaEntry['agent']
     if (q.accountId && !accountMap.has(`${agent}\u0000${q.accountId}`)) {

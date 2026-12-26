@@ -6,6 +6,22 @@ const TRANSIENT_CONNECTIONS = new Set<QuotaSnapshotRecord['connection']>([
   'loading',
 ])
 
+// Product copy allows a clock-marked reuse of the last quota for a temporary
+// query failure, while an expired/disconnected plan is treated as unsubscribed.
+// The wire record carries no plan-expiry timestamp, so bound stale reuse to one
+// day: longer than any transient outage/recovery window, short enough that an
+// abandoned provider cannot linger for days.
+export const QUOTA_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+/** Whether a deduped quota snapshot should be visible to quota widgets at `nowMs`. */
+export function isQuotaSnapshotVisible(snapshot: QuotaSnapshotRecord, nowMs: number): boolean {
+  const stale = snapshot.stale === true || TRANSIENT_CONNECTIONS.has(snapshot.connection)
+  if (!stale) return snapshot.connection === 'connected'
+  const updated = Date.parse(snapshot.updatedAt)
+  if (!Number.isFinite(updated)) return false
+  return nowMs - updated <= QUOTA_STALE_MAX_AGE_MS
+}
+
 function updatedAtMs(snapshot: QuotaSnapshotRecord): number {
   const ms = Date.parse(snapshot.updatedAt)
   return Number.isNaN(ms) ? 0 : ms
