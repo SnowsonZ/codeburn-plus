@@ -4,8 +4,13 @@ import type { SessionSummary } from '../types.js'
 import { dedupeQuotaSnapshots } from './quota-dedup.js'
 import type { DeviceRegistration, QuotaSnapshotRecord, WidgetQuotaEntry } from './types.js'
 
-export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity', 'opencode'] as const
+export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity', 'opencode', 'hermes'] as const
 export type WidgetAgentId = typeof WIDGET_AGENTS[number]
+/** Clients that predate Hermes expect the previous four-agent projection. */
+export const PREVIOUS_WIDGET_AGENTS = ['codex', 'zcode', 'antigravity', 'opencode'] as const
+/** Clients that predate OpenCode expect the original three-agent projection. */
+export const LEGACY_WIDGET_AGENTS = ['codex', 'zcode', 'antigravity'] as const
+const QUOTA_WIDGET_AGENTS: ReadonlySet<string> = new Set(['codex', 'zcode', 'antigravity', 'opencode'])
 
 export type WidgetUsageRecord = {
   day: string
@@ -40,6 +45,10 @@ export type WidgetSnapshotV2 = {
 
 function isWidgetAgent(provider: string): provider is WidgetAgentId {
   return (WIDGET_AGENTS as readonly string[]).includes(provider)
+}
+
+function isQuotaWidgetAgent(provider: string): provider is WidgetQuotaEntry['agent'] {
+  return QUOTA_WIDGET_AGENTS.has(provider)
 }
 
 function localDayString(date: Date): string {
@@ -185,9 +194,10 @@ export function buildWidgetSnapshotV2(params: {
     }
   }
 
-  const dedupedQuota = dedupeQuotaSnapshots(params.quotaSnapshots).filter(q => isWidgetAgent(q.provider))
+  // Hermes has no quota provider; keep it out of quota entries while still counting its usage.
+  const dedupedQuota = dedupeQuotaSnapshots(params.quotaSnapshots).filter(q => isWidgetAgent(q.provider) && isQuotaWidgetAgent(q.provider))
   const entries: WidgetQuotaEntry[] = dedupedQuota.map(q => {
-    const agent = q.provider as WidgetAgentId
+    const agent = q.provider as WidgetQuotaEntry['agent']
     if (q.accountId && !accountMap.has(`${agent}\u0000${q.accountId}`)) {
       accountMap.set(`${agent}\u0000${q.accountId}`, {
         id: q.accountId,
@@ -278,18 +288,17 @@ function materializeAggregates(snapshot: WidgetSnapshotV2): WidgetSnapshotV2 {
     }
   }
 
-  const quotaByAgent = WIDGET_AGENTS.map(id => {
+  const quotaByAgent = WIDGET_AGENTS.flatMap(id => {
     const matching = snapshot.quota.entries.filter(e => e.agent === id)
-    if (matching.length === 0) {
-      return { id, stale: false, windows: [] as Array<{ label: string; percent: number; resetsAt: string | null }> }
-    }
+    // Only quota-capable agents with published windows roll up into legacy consumers.
+    if (matching.length === 0 || matching[0]!.windows.length === 0) return []
     // Primary rollup picks the entry with lowest remaining percent (highest risk) or first healthy entry
     const primary = matching[0]!
-    return {
+    return [{
       id,
       stale: matching.every(e => e.stale === true),
       windows: primary.windows,
-    }
+    }]
   })
 
   return {
@@ -304,6 +313,49 @@ function materializeAggregates(snapshot: WidgetSnapshotV2): WidgetSnapshotV2 {
       agents: quotaByAgent,
     },
   }
+}
+
+/**
+ * Project a v2 snapshot to an older client agent set. Drops usage records,
+ * quota entries and day totals for agents the client cannot decode; missing
+ * agents are omitted rather than synthesized as empty rows.
+ */
+export function projectWidgetSnapshotV2(
+  snapshot: WidgetSnapshotV2,
+  agents: readonly WidgetAgentId[],
+): WidgetSnapshotV2 {
+  const allowed = new Set<WidgetAgentId>(agents)
+  const keptRecords = snapshot.usage.records.filter(rec => allowed.has(rec.agent))
+  const dayTotals = new Map(snapshot.usage.days.map(day => [day.day, 0]))
+  for (const rec of keptRecords) {
+    if (dayTotals.has(rec.day)) dayTotals.set(rec.day, (dayTotals.get(rec.day) ?? 0) + rec.tokens)
+  }
+  return {
+    ...snapshot,
+    usage: {
+      ...snapshot.usage,
+      agents: snapshot.usage.agents.filter(row => allowed.has(row.id)),
+      days: snapshot.usage.days.map(day => ({ ...day, tokens: dayTotals.get(day.day) ?? 0 })),
+      records: keptRecords,
+    },
+    quota: {
+      ...snapshot.quota,
+      agents: snapshot.quota.agents.filter(row => allowed.has(row.id)),
+      entries: snapshot.quota.entries.filter(entry => allowed.has(entry.agent)),
+    },
+  }
+}
+
+/**
+ * Client protocol projection: 3 = Hermes-aware five-agent snapshot,
+ * 2 = previous OpenCode-era four-agent snapshot, 1 = original three-agent.
+ */
+export function projectWidgetSnapshotForClientVersion(
+  snapshot: WidgetSnapshotV2,
+  clientVersion: number,
+): WidgetSnapshotV2 {
+  if (!Number.isFinite(clientVersion) || clientVersion >= 3) return snapshot
+  return projectWidgetSnapshotV2(snapshot, clientVersion === 2 ? PREVIOUS_WIDGET_AGENTS : LEGACY_WIDGET_AGENTS)
 }
 
 export function filterWidgetSnapshotV2(

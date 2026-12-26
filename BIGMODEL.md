@@ -26,8 +26,9 @@ npm --prefix app run package:bigmodel
 
 将带小组件的本地构建放入 macOS 的「应用程序」或用户的「应用程序」目录，再打开应用。随后在桌面右键选择 **编辑小组件**，搜索 **CodeBurn**。可添加 **今日用量**、**7 天趋势** 和 **套餐额度**，每种都有小号和中号。套餐额度另有大号。
 
-- 今日用量显示 Codex、ZCode、Antigravity 和 OpenCode 的 Token 数和缓存命中率。同一 Agent 的桌面与 CLI 用量合计。非零用量按 Token 从高到低排列。
-- 7 天趋势按本机自然日汇总四款 Agent。缓存读取和写入的输入 Token 各计一次。
+- 今日用量把 Codex、ZCode、Antigravity、OpenCode 和 Hermes Agent 五款 Agent 统一按当日 Token 用量从高到低排序，只展示前 4 名（零用量不显示），并显示总计、各 Agent 的 Token 数和缓存命中率。同一 Agent 的桌面与 CLI 用量合计；第 5 名及以后不显示。
+- 7 天趋势按本机自然日汇总上述五款 Agent。缓存读取和写入的输入 Token 各计一次。
+- Hermes Agent 纳入用量统计与排名，但没有套餐额度，因此不会出现在套餐额度组件中。
 - 套餐额度显示 CodeBurn 已连接账户的用量窗口。数字显示剩余比例。卡带左卷轴表示剩余，右卷轴表示已用。剩余统一使用暖橙色，已用使用暖灰色，耗尽时显示红色标记。列表不预设固定窗口列：每个 Agent 按自己拥有的窗口数量等宽排布，每个卡带内标明 5h、周或月。Agent 和模型组用图标区分。OpenCode Go 额度读取本机 OpenCode 应用写入的本地服务信息，需要打开并登录 OpenCode 应用。小号组件为每个 Agent 显示剩余比例最低的活跃窗口并标注对应周期，中号和大号按窗口数量自适应排布。到达重置时间的窗口显示「待更新」，取得新额度后恢复百分比。临时查询失败时，时钟标记表示沿用上次额度；套餐过期、失效或未连接时一律视为未订阅，不再展示对应卡片或 Agent 行。应用 Plans 页同样不展示已过期或未连接的套餐。首次添加后需要等应用写入快照，之后由 macOS 安排实际刷新时间。CodeBurn 关闭后停止写入新快照。跨日后，今日用量和趋势等待下一次同步。
 
 Antigravity 套餐规格只通过官方文档化的 `agy` CLI 自定义 `statusLine` 获取：应用启动时会在 `~/.gemini/antigravity-cli/settings.json` 配置本地 helper（若已有自定义 `statusLine` 命令或该 CodeBurn 命令被禁用则不覆盖）。`agy` 交互式会话状态变化时把官方 JSON 传入 stdin，helper 仅将 `plan_tier` 与脱敏的 `quota` 原子写入 `codeburn-statusline.json`（不保存邮箱、会话、路径或转录），应用读取它补充套餐标题；额度窗口仍来自官方 `agy usage --json`。首次打开交互式 `agy` 会话后套餐规格才会更新。

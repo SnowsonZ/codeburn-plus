@@ -42,6 +42,35 @@ struct SnapshotValidationTest {
         }
         let full = try decode(["version": 1, "updatedAt": timestamp, "usage": usage, "quota": quota])
         precondition(full.isComplete && full.usage?.total == 0)
+        // Hermes joins the same token ranking; today's widget shows only the
+        // top four non-zero agents and omits the fifth even when it has usage.
+        let allIds = ["codex", "zcode", "antigravity", "opencode", "hermes"]
+        let fiveTokens = [500, 0, 100, 400, 700]
+        let fiveUsage: [String: Any] = [
+            "day": day, "updatedAt": timestamp,
+            "agents": allIds.enumerated().map { index, id in
+                let tokens = fiveTokens[index]
+                return ["id": id, "tokens": tokens, "input": max(0, tokens - 10),
+                        "cached": max(0, tokens - 40)] as [String: Any]
+            },
+            "days": (14...20).map { ["day": "2026-11-\\($0)", "tokens": 0] as [String: Any] },
+        ]
+        let five = try decode(["version": 1, "updatedAt": timestamp, "usage": fiveUsage, "quota": quota])
+        precondition(five.isComplete)
+        precondition(five.usage?.total == 1700)
+        precondition(five.usage?.rankedAgents.map(\\.id) == [.hermes, .codex, .opencode, .antigravity])
+        let crowdedTokens = [50, 60, 70, 80, 90]
+        let crowdedUsage: [String: Any] = [
+            "day": day, "updatedAt": timestamp,
+            "agents": allIds.enumerated().map { index, id in
+                let tokens = crowdedTokens[index]
+                return ["id": id, "tokens": tokens, "input": tokens - 1, "cached": 0] as [String: Any]
+            },
+            "days": (14...20).map { ["day": "2026-11-\\($0)", "tokens": 0] as [String: Any] },
+        ]
+        let crowded = try decode(["version": 1, "updatedAt": timestamp, "usage": crowdedUsage, "quota": quota])
+        precondition(crowded.isComplete)
+        precondition(crowded.usage?.rankedAgents.map(\\.id) == [.hermes, .opencode, .antigravity, .zcode])
         let unavailableQuota: [String: Any] = ["updatedAt": timestamp,
             "agents": [["id": "codex", "windows": [["label": "Weekly", "percent": 0, "resetsAt": NSNull()]]],
                        ["id": "zcode", "windows": [], "stale": true]],
@@ -202,6 +231,8 @@ struct SnapshotValidationTest {
         precondition(decodedV2 != nil && decodedV2!.version == 2 && decodedV2!.isComplete)
         let onlyHome = decodedV2!.filtered(deviceId: "home", accountId: "all")
         precondition(onlyHome.usage?.total == 900)
+        precondition(onlyHome.usage?.agents.count == Agent.allCases.count)
+        precondition(onlyHome.usage?.agents.first(where: { $0.id == .hermes })?.tokens == 0)
         precondition(onlyHome.usage?.days.last?.tokens == 900)
         precondition(onlyHome.quota?.entries?.count == 2)
         let onlyWork = decodedV2!.filtered(deviceId: "all", accountId: "codex:work")

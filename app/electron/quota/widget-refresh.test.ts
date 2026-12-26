@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { createWidgetQuotaReader } from './widget-refresh'
 import { createAntigravityCliReader, fetchAntigravityCliQuota } from './antigravity-cli'
-import { buildWidgetSnapshotV2, WIDGET_KEYCHAIN_PENDING } from '../widget-snapshot'
+import { buildWidgetSnapshotV2, WIDGET_AGENTS, WIDGET_KEYCHAIN_PENDING } from '../widget-snapshot'
 import usage from './fixtures/antigravity-cli-usage.json'
 import type { QuotaProvider } from './types'
 
@@ -23,7 +23,7 @@ describe('widget Antigravity sample', () => {
       poll: { codex: async () => ({ quota: { ...row('codex'), accountId: 'codex-account' } }), zcode: async () => ({ quota: row('zcode') }) } })
     const first = await reader(new AbortController().signal)
     expect(WIDGET_KEYCHAIN_PENDING in first[1]!).toBe(true)
-    const reports = Array.from({ length: 4 }, () => ({ history: { daily: [{ date: '2026-11-20', inputTokens: 10, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }] } }))
+    const reports = Array.from({ length: WIDGET_AGENTS.length }, () => ({ history: { daily: [{ date: '2026-11-20', inputTokens: 10, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }] } }))
     const snapshot = buildWidgetSnapshotV2({ reports, quotaRows: first, now: new Date('2026-11-20T12:00:00') })!
     expect(snapshot.usage.records.find(record => record.agent === 'zcode')).toMatchObject({ accountId: 'unattributed', tokens: 11 })
     expect(snapshot.quota.entries.some(entry => entry.agent === 'zcode')).toBe(false)
@@ -62,7 +62,7 @@ describe('widget Antigravity sample', () => {
     const rows = await reader(new AbortController().signal)
     expect(pollAntigravity).not.toHaveBeenCalled()
     expect(rows[2]).toMatchObject({ provider: 'antigravity', source: 'antigravity-cli', connection: 'connected', details: [window], updatedAt: new Date(now - 30_000).toISOString() })
-    const snapshot = buildWidgetSnapshotV2({ reports: Array.from({ length: 4 }, () => ({ history: { daily: [] } })), quotaRows: rows, now: new Date(now) })
+    const snapshot = buildWidgetSnapshotV2({ reports: Array.from({ length: WIDGET_AGENTS.length }, () => ({ history: { daily: [] } })), quotaRows: rows, now: new Date(now) })
     expect(snapshot?.quota.entries.find(entry => entry.agent === 'antigravity')).toMatchObject({ windows: [window], updatedAt: new Date(now - 30_000).toISOString() })
   })
 
@@ -123,7 +123,7 @@ describe('widget Antigravity sample', () => {
     })
     const rows = await reader(new AbortController().signal)
     expect(rows.map(item => item.provider)).toEqual(['codex', 'zcode', 'opencode'])
-    const reports = Array.from({ length: 4 }, () => ({ history: { daily: [] } }))
+    const reports = Array.from({ length: WIDGET_AGENTS.length }, () => ({ history: { daily: [] } }))
     const snapshot = buildWidgetSnapshotV2({ reports, quotaRows: rows, now: new Date(now) })!
     expect(snapshot.quota.agents.map(agent => agent.id)).toEqual(['codex', 'zcode', 'opencode'])
     const ordered = [opencodeWindow[1], opencodeWindow[0], opencodeWindow[2]]

@@ -13,7 +13,7 @@ private func copy(_ chinese: String, _ english: String) -> String {
 }
 
 private enum Agent: String, Decodable, CaseIterable {
-    case codex, zcode, antigravity, opencode
+    case codex, zcode, antigravity, opencode, hermes
 
     var name: String {
         switch self {
@@ -21,6 +21,7 @@ private enum Agent: String, Decodable, CaseIterable {
         case .zcode: "ZCode"
         case .antigravity: "Antigravity"
         case .opencode: "OpenCode"
+        case .hermes: "Hermes Agent"
         }
     }
 
@@ -30,7 +31,14 @@ private enum Agent: String, Decodable, CaseIterable {
         case .zcode: Color(rgb: 0x4387fb)
         case .antigravity: Color(rgb: 0xd946ef)
         case .opencode: Color(rgb: 0x5b835b)
+        case .hermes: Color(rgb: 0xc7523e)
         }
+    }
+
+    /// Hermes has no plan quota provider, but still needs a visual fallback
+    /// when its monochrome glyph is absent.
+    var fallbackSymbol: String {
+        self == .hermes ? "bird" : "terminal"
     }
 
     var maxQuotaWindows: Int {
@@ -88,8 +96,17 @@ private struct UsageSnapshot: Decodable {
 
     var total: Int? { sum(agents.map(\.tokens)) }
 
+    /// Today's widget shows only the four highest-token agents. Zero-usage
+    /// agents are omitted, and agents share a stable order for equal totals.
     var rankedAgents: [UsageAgent] {
-        agents.filter { $0.tokens != 0 }.sorted { ($0.tokens ?? -1) > ($1.tokens ?? -1) }
+        let order = Dictionary(uniqueKeysWithValues: Agent.allCases.enumerated().map { ($0.element, $0.offset) })
+        let sorted = agents.filter { ($0.tokens ?? 0) > 0 }.sorted { left, right in
+            let lt = left.tokens ?? -1
+            let rt = right.tokens ?? -1
+            if lt != rt { return lt > rt }
+            return (order[left.id] ?? 0) < (order[right.id] ?? 0)
+        }
+        return Array(sorted.prefix(4))
     }
 
     var cacheRate: Double? {
@@ -266,6 +283,9 @@ private struct Snapshot: Decodable {
     let usage: UsageSnapshot?
     let quota: QuotaSnapshot?
 
+    /// Snapshots written before Hermes support carry the previous four agents.
+    private static let legacyAgents: Set<Agent> = [.codex, .zcode, .antigravity, .opencode]
+
     private static func validWindows(_ windows: [QuotaWindow], for agent: Agent) -> Bool {
         !windows.isEmpty && windows.count <= agent.maxQuotaWindows &&
             Set(windows.map(\.label)).count == windows.count && windows.allSatisfy { window in
@@ -277,9 +297,10 @@ private struct Snapshot: Decodable {
     var isComplete: Bool {
         let quotaAgents: Set<Agent> = [.codex, .zcode]
         guard (version == 1 || version == 2), let updatedAt, parseDate(updatedAt) != nil,
-              let usage, let quota, usage.updatedAt == updatedAt, quota.updatedAt == updatedAt,
-              usage.agents.count == Agent.allCases.count,
-              Set(usage.agents.map(\.id)) == Set(Agent.allCases),
+              let usage, let quota, usage.updatedAt == updatedAt, quota.updatedAt == updatedAt else { return false }
+        let usageAgentIds = Set(usage.agents.map(\.id))
+        guard usage.agents.count == usageAgentIds.count,
+              usageAgentIds == Set(Agent.allCases) || usageAgentIds == Self.legacyAgents,
               usage.days.count == 7, usage.days.last?.day == usage.day,
               Set(usage.days.map(\.day)).count == 7 else { return false }
 
@@ -427,7 +448,7 @@ private struct Snapshot: Decodable {
 
     static func sample(now: Date) -> Self {
         let updated = now.ISO8601Format()
-        let counts = [29_400_000, 12_800_000, 760_000, 18_300_000]
+        let counts = [29_400_000, 12_800_000, 760_000, 18_300_000, 3_200_000]
         let agents = zip(Agent.allCases, counts).map { id, tokens in
             UsageAgent(id: id, tokens: tokens, input: tokens - 1_000, cached: tokens * 9 / 10)
         }
@@ -612,7 +633,7 @@ private enum Card: String {
 
     var description: String {
         switch self {
-        case .today: copy("四款 Agent 的用量和缓存命中率。", "Tokens and cache hits for your four agents.")
+        case .today: copy("今日 Token 前 4 款 Agent 的用量和缓存命中率。", "Tokens and cache hits for your top four agents today.")
         case .trend: copy("最近 7 天的用量。", "Tokens used over the last seven days.")
         case .quota: copy("各 Agent 的套餐窗口及剩余比例。", "Remaining percentage for each agent’s plan windows.")
         }
@@ -994,7 +1015,7 @@ private struct WidgetCard: View {
         let numberSize: CGFloat = wide ? 10 : 9
         let label = todayAgentAccessibilityLabel(row)
         return HStack(spacing: 4) {
-            quotaLogo("provider-" + row.id.rawValue, fallback: "terminal", size: 10)
+            quotaLogo("provider-" + row.id.rawValue, fallback: row.id.fallbackSymbol, size: 10)
                 .foregroundStyle(finish.ink)
             if !wide { Spacer(minLength: 2) }
             tokenValue(row.tokens, numberSize: numberSize, unitSize: 7, detail: true)
@@ -1314,7 +1335,7 @@ private struct WidgetCard: View {
 
     private func quotaSourceIcon(_ agent: QuotaAgent, size: CGFloat? = nil) -> some View {
         HStack(spacing: 3) {
-            quotaLogo("provider-" + agent.id.rawValue, fallback: "terminal", size: size ?? quotaIconSize)
+            quotaLogo("provider-" + agent.id.rawValue, fallback: agent.id.fallbackSymbol, size: size ?? quotaIconSize)
                 .frame(width: quotaProviderAxis * 2)
                 .accessibilityLabel(agent.id.name)
                 .help(agent.id.name)

@@ -18,7 +18,7 @@
 3. **自用可信边界**：多设备均为本人自用可信设备，允许设备间同步项目名、分支名、PR 链接、归因结果与会话统计元数据；**仍严格禁止**同步 prompt 正文、代码 diff、bash 敏感参数与明文凭据。
 4. **Tailscale 私网与错峰在线**：所有设备接入同一 Tailscale 私网，以 24 小时常在线的 `home` 节点为主聚合点，解决笔记本关机、合盖导致的错峰在线与 iPhone 24 小时可用问题。
 5. **账号体系前瞻扩展**：优先覆盖 Claude、Codex、ZCode/BigModel、Antigravity 的账号归因，同时提供规则映射机制以平滑适配后续的 `opencode`、`pi` 等工具；存量无法反推账号的历史会话统一归为 `unattributed`（或按配置绑定设备默认账号）。
-6. **小组件聚焦**：macOS 与 iPhone 小组件继续聚焦 Codex、ZCode、Antigravity 三款 Agent 的今日用量、7 天趋势与套餐额度，升级为多设备合并、去重多账号额度以及按设备/账号筛选。
+6. **小组件聚焦**：macOS 与 iPhone 小组件统一统计 Codex、ZCode、Antigravity、OpenCode 与 Hermes Agent 五款 Agent；今日用量按 Token 取前 4 名，7 天趋势汇总五款 Agent，套餐额度仅展示有额度窗口的 Agent（Hermes 无套餐额度），并升级为多设备合并、去重多账号额度以及按设备/账号筛选。
 
 ---
 

@@ -251,7 +251,7 @@ test('system dark uses walnut in both the widget and its in-app preview', () => 
   assert.equal(colors('', false, false).finish, 'light')
   assert.equal(colors('dark', false, true).finish, 'dark')
 })
-const agentIds = ['codex', 'zcode', 'antigravity', 'opencode']
+const agentIds = ['codex', 'zcode', 'antigravity', 'opencode', 'hermes']
 const quotaAgentIds = ['codex', 'zcode']
 const oldStamp = '2026-11-20T15:00:00.000Z'
 const newStamp = '2026-11-20T16:00:00.000Z'
@@ -270,6 +270,21 @@ function fixture(updatedAt, total = 1) {
     },
   }
 }
+
+test('accepts current five-agent snapshots plus previous four- and legacy three-agent snapshots', () => {
+  const accepts = runInNewContext(functions + '; isCompleteSnapshot', { agentIds, quotaAgentIds })
+  const current = fixture(newStamp)
+  assert(accepts(current))
+  const previous = fixture(newStamp)
+  previous.usage.agents = previous.usage.agents.slice(0, 4)
+  assert(accepts(previous))
+  const legacy = fixture(newStamp)
+  legacy.usage.agents = legacy.usage.agents.slice(0, 3)
+  assert(accepts(legacy))
+  const unknown = fixture(newStamp)
+  unknown.usage.agents[4] = { ...unknown.usage.agents[4], id: 'other' }
+  assert.equal(accepts(unknown), false)
+})
 
 test('accepts a complete official AGY quota or a fresh snapshot with only the required providers', () => {
   const accepts = runInNewContext(functions + '; isCompleteSnapshot', { agentIds, quotaAgentIds })
@@ -337,7 +352,7 @@ test('coherent shared widgets reject legacy and partial generations and retain l
   assert.equal(trend.data.day, old.usage.day)
   assert.equal(trend.updatedAt, oldStamp)
   assert.equal(new Set(c.urls).size, 1)
-  assert.equal(c.urls[0], 'https://host.ts.net/codeburn-snapshot?v=2')
+  assert.equal(c.urls[0], 'https://host.ts.net/codeburn-snapshot?v=3')
 })
 
 test('older concurrent responses or same-stamp conflicts do not replace a newer complete snapshot', async () => {
@@ -474,9 +489,53 @@ test('v2 snapshots pass validation and loadData appends device/account query par
   assert.equal(api.isCompleteSnapshot({ ...v2, quota: { ...v2.quota, agents: [], entries: [] } }), true)
   assert.equal(api.isCompleteSnapshot({ ...v2, quota: { ...v2.quota, agents: [{ id: 'zcode', windows: [] }], entries: [] } }), false)
   const result = await api.loadData('today')
-  assert.equal(urls[0], 'https://hub.example.test/codeburn-snapshot?v=2&device=dev-mbp&account=acc-work')
+  assert.equal(urls[0], 'https://hub.example.test/codeburn-snapshot?v=3&device=dev-mbp&account=acc-work')
   assert.equal(result.filterBadge, 'MacBook Pro · Work')
   assert.equal(result.data.agents[0].tokens, 1000)
+})
+
+test('today widget ranks Hermes with every other agent and renders only the top four', () => {
+  const source = script.slice(script.indexOf('function todayPanel('), script.indexOf('function sleeveImage('))
+  const seen = []
+  const totals = []
+  function node() {
+    return { children: [], addSpacer() {} }
+  }
+  const { todayPanel } = runInNewContext(source + '; ({ todayPanel })', {
+    agentIds,
+    sum: values => values.reduce((total, value) => total + value, 0),
+    tokenTotal(_parent, count, family) { totals.push([count, family]) },
+    horizontal(parent) { const row = node(); parent.children.push(row); return row },
+    slot(parent, width, height) {
+      const ticker = { width, height, children: [], addSpacer() {} }
+      parent.children.push(ticker)
+      return ticker
+    },
+    icon(ticker, id, size, fallback) { seen.push({ id, fallback }) },
+    tokenAmount(ticker, tokens) { ticker.tokens = tokens },
+  })
+  const widget = node()
+  todayPanel(widget, { agents: [
+    { id: 'codex', tokens: 100 },
+    { id: 'zcode', tokens: 0 },
+    { id: 'antigravity', tokens: 300 },
+    { id: 'opencode', tokens: 400 },
+    { id: 'hermes', tokens: 900 },
+  ] }, 'medium', 200)
+  assert.deepEqual(seen.map(row => row.id), ['hermes', 'opencode', 'antigravity', 'codex'])
+  assert.equal(seen[0].fallback, 'bird')
+  assert.equal(totals[0][0], 1700)
+
+  seen.length = 0
+  todayPanel(widget, { agents: [
+    { id: 'codex', tokens: 10 },
+    { id: 'zcode', tokens: 20 },
+    { id: 'antigravity', tokens: 30 },
+    { id: 'opencode', tokens: 40 },
+    { id: 'hermes', tokens: 50 },
+  ] }, 'small', 200)
+  assert.deepEqual(seen.map(row => row.id), ['hermes', 'opencode', 'antigravity', 'zcode'])
+  assert.equal(seen.some(row => row.id === 'codex'), false)
 })
 
 test('install-mac.mjs rejects --remote-hub when neither --access-key nor --key-file is provided', async () => {

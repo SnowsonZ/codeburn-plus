@@ -68,9 +68,9 @@ const paint = Object.fromEntries(Object.entries(finishes[finish]).map(([role, he
 const palette = automatic ? Object.fromEntries(Object.keys(paint).map(role => [
   role, Color.dynamic(paint[role], new Color(finishes[systemDarkFinish][role])),
 ])) : paint
-const agentIds = ['codex', 'zcode', 'antigravity', 'opencode']
+const agentIds = ['codex', 'zcode', 'antigravity', 'opencode', 'hermes']
 const quotaAgentIds = ['codex', 'zcode']
-const agentColors = ['#06b6d4', '#4387fb', '#d946ef', '#5b835b']
+const agentColors = ['#06b6d4', '#4387fb', '#d946ef', '#5b835b', '#c7523e']
 const coverColors = light ? ['#dcd4c8','#d2c9bc','#d9cdc0','#cfc4b4','#d7ccbe','#cec6ba']
   : walnut ? ['#b88d60','#af805a','#c6a586','#c89454','#ae917e','#c7a78b']
   : ['#837168','#716159','#998579','#a7917f','#7f6c62','#957f70']
@@ -462,7 +462,11 @@ function sameAgents(rows, expected) {
 }
 
 function agentRows(rows, expected = agentIds) {
-  return sameAgents(rows, expected) || (expected === agentIds && sameAgents(rows, ['codex', 'zcode', 'antigravity']))
+  if (sameAgents(rows, expected)) return true
+  // Newer scripts also accept snapshots from bridges that predate OpenCode
+  // (three agents) or Hermes (four agents) so upgrades work in either order.
+  return expected === agentIds && (
+    sameAgents(rows, agentIds.slice(0, 4)) || sameAgents(rows, agentIds.slice(0, 3)))
 }
 
 function validWindows(windows, agentId) {
@@ -510,7 +514,7 @@ function endpoint(route, query = '') {
 }
 
 function snapshotQueryString() {
-  const parts = ['v=2']
+  const parts = ['v=3']
   const dev = typeof requestedDevice === 'string' && requestedDevice ? requestedDevice : null
   const acct = typeof requestedAccount === 'string' && requestedAccount ? requestedAccount : null
   if (dev) parts.push('device=' + encodeURIComponent(dev))
@@ -535,7 +539,7 @@ function resolveFilterBadge(snapshot) {
 
 function privateRequest(url) {
   const request = new Request(url)
-  request.headers = { Authorization: `Bearer ${settings.accessKey}`, 'X-CodeBurn-Widget-Version': '2' }
+  request.headers = { Authorization: `Bearer ${settings.accessKey}`, 'X-CodeBurn-Widget-Version': '3' }
   request.timeoutInterval = 7
   request.onRedirect = () => null
   return request
@@ -817,12 +821,16 @@ function todayPanel(widget, usage, family, width) {
   const small = family === 'small'
   tokenTotal(widget, sum(usage.agents.map(agent => agent.tokens)), family)
   widget.addSpacer()
-  const ranked = usage.agents.filter(agent => agent.tokens !== 0)
-    .sort((a, b) => (b.tokens ?? -1) - (a.tokens ?? -1))
+  // Today's widget ranks all five agents together and renders at most the top
+  // four non-zero rows, highest token usage first.
+  const ranked = usage.agents.filter(agent => (agent.tokens ?? 0) > 0)
+    .sort((a, b) => (b.tokens ?? -1) - (a.tokens ?? -1) ||
+      agentIds.indexOf(a.id) - agentIds.indexOf(b.id))
+    .slice(0, 4)
   for (const agent of ranked) {
     const row = horizontal(widget)
     const ticker = slot(row, small ? Math.max(52, width * 0.47) : 138, 13)
-    icon(ticker, agent.id, 9, 'terminal')
+    icon(ticker, agent.id, 9, agent.id === 'hermes' ? 'bird' : 'terminal')
     ticker.addSpacer()
     tokenAmount(ticker, agent.tokens, 8.7, 7)
     row.addSpacer()

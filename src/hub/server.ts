@@ -25,7 +25,7 @@ import {
   type SyncPullResponse,
   type SyncPushRequest,
 } from './types.js'
-import { buildWidgetSnapshotV2, filterWidgetSnapshotV2 } from './widget-snapshot-v2.js'
+import { buildWidgetSnapshotV2, filterWidgetSnapshotV2, projectWidgetSnapshotForClientVersion } from './widget-snapshot-v2.js'
 
 export const DEFAULT_HUB_PORT = 37461
 export const DEFAULT_HUB_HOST = '127.0.0.1'
@@ -673,10 +673,17 @@ export class HubServer {
         device: url.searchParams.get('device'),
         account: url.searchParams.get('account'),
       })
+      const rawHeaderVersion = req.headers['x-codeburn-widget-version']
+      const headerVersion = Number(Array.isArray(rawHeaderVersion) ? rawHeaderVersion[0] : rawHeaderVersion)
+      const queryVersion = Number(url.searchParams.get('v') ?? undefined)
+      const clientVersion = Number.isFinite(headerVersion) && headerVersion > 0
+        ? headerVersion
+        : Number.isFinite(queryVersion) && queryVersion > 0 ? queryVersion : 1
+      const snapshot = projectWidgetSnapshotForClientVersion(filtered, clientVersion)
 
-      if (pathname === '/codeburn-snapshot') return sendJson(res, 200, filtered)
-      if (pathname === '/codeburn-usage') return sendJson(res, 200, { version: 2, ...filtered.usage })
-      return sendJson(res, 200, { version: 2, ...filtered.quota })
+      if (pathname === '/codeburn-snapshot') return sendJson(res, 200, snapshot)
+      if (pathname === '/codeburn-usage') return sendJson(res, 200, { version: 2, ...snapshot.usage })
+      return sendJson(res, 200, { version: 2, ...snapshot.quota })
     }
 
     return sendJson(res, 404, { error: 'not_found' })

@@ -392,6 +392,67 @@ describe('HubServer & LaunchAgent deployment', () => {
     expect(snapMbp.usage.records[0]!.deviceId).toBe('dev-mbp')
   })
 
+  it('serves Hermes in v3 widget snapshots while projecting old clients down to four or three agents', async () => {
+    const reg = await fetch(`${baseUrl}/api/v1/devices/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pairingKey}` },
+      body: JSON.stringify({ id: 'dev-hermes', name: 'Hermes', fingerprint: 'fp-hermes' }),
+    }).then(r => r.json()) as { syncToken: string }
+    const today = (() => {
+      const now = new Date()
+      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+    })()
+    const session: SyncedSessionRecord = {
+      ...sampleSession('dev-hermes', 'Hermes', 'hermes-account', 100),
+      account: { id: 'hermes-account', provider: 'hermes', label: 'Hermes Agent' },
+      firstTimestamp: `${today}T08:00:00.000Z`,
+      lastTimestamp: `${today}T08:10:00.000Z`,
+      updatedAt: `${today}T08:11:00.000Z`,
+      totalInputTokens: 100,
+      totalOutputTokens: 20,
+      totalReasoningTokens: 99,
+      totalCacheReadTokens: 40,
+      totalCacheWriteTokens: 0,
+    }
+    const push = await fetch(`${baseUrl}/api/v1/sync/push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.syncToken}` },
+      body: JSON.stringify({
+        device: { id: 'dev-hermes', name: 'Hermes' },
+        cursor: `${today}T08:30:00.000Z`,
+        sessions: [session],
+      }),
+    })
+    expect(push.status).toBe(200)
+
+    const widgetKey = hub.getWidgetAccessKey()
+    const getSnapshot = (version?: string) => fetch(`${baseUrl}/codeburn-snapshot${version ? `?v=${version}` : ''}`, {
+      headers: { Authorization: `Bearer ${widgetKey}`, ...(version ? { 'X-CodeBurn-Widget-Version': version } : {}) },
+    }).then(r => r.json()) as Promise<{
+      usage: { agents: Array<{ id: string; tokens: number }>; records: Array<{ agent: string; tokens: number }>; days: Array<{ tokens: number }> }
+      quota: { agents: Array<{ id: string }> }
+    }>
+
+    const current = await getSnapshot('3')
+    expect(current.usage.agents.map(agent => agent.id)).toEqual(['codex', 'zcode', 'antigravity', 'opencode', 'hermes'])
+    expect(current.usage.agents.find(agent => agent.id === 'hermes')?.tokens).toBe(160)
+    expect(current.usage.records).toEqual(expect.arrayContaining([expect.objectContaining({ agent: 'hermes', tokens: 160 })]))
+    expect(current.quota.agents.some(agent => agent.id === 'hermes')).toBe(false)
+
+    const previous = await getSnapshot('2')
+    expect(previous.usage.agents.map(agent => agent.id)).toEqual(['codex', 'zcode', 'antigravity', 'opencode'])
+    expect(previous.usage.records.some(record => record.agent === 'hermes')).toBe(false)
+
+    const legacy = await getSnapshot()
+    expect(legacy.usage.agents.map(agent => agent.id)).toEqual(['codex', 'zcode', 'antigravity'])
+    expect(legacy.usage.records.some(record => record.agent === 'hermes')).toBe(false)
+
+    const usage = await fetch(`${baseUrl}/codeburn-usage?v=3`, {
+      headers: { Authorization: `Bearer ${widgetKey}`, 'X-CodeBurn-Widget-Version': '3' },
+    }).then(r => r.json()) as { agents: Array<{ id: string; tokens: number }> }
+    expect(usage.agents.find(agent => agent.id === 'hermes')?.tokens).toBe(160)
+  })
+
   it('builds Intel-compatible LaunchAgent plist without hardcoding /opt/homebrew/bin', () => {
     const plist = buildHubLaunchAgentPlist({
       nodePath: '/usr/local/bin/node',

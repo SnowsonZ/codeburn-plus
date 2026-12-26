@@ -276,3 +276,87 @@ test('omits unsubscribed v2 quota agents and accepts an empty plan list', async 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+
+test('projects Hermes for v3 clients while v2 and legacy clients keep four and three agents', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codeburn-quota-hermes-'))
+  const file = join(dir, 'snapshot.json')
+  const key = randomBytes(32).toString('hex')
+  const server = quotaServer(key, file).listen(0, '127.0.0.1')
+  try {
+    await once(server, 'listening')
+    const base = `http://127.0.0.1:${server.address().port}`
+    const url = base + '/codeburn-snapshot'
+    const updatedAt = '2026-11-20T01:00:00.000Z'
+    const allAgents = ['codex', 'zcode', 'antigravity', 'opencode', 'hermes']
+    const snapshot = {
+      version: 2, updatedAt,
+      devices: [{ id: 'dev-a', name: 'Mac', online: true, lastSyncAt: updatedAt }],
+      accounts: [{ id: 'hermes-a', provider: 'hermes', label: 'Hermes Agent' }],
+      usage: {
+        updatedAt, day: '2026-11-20',
+        agents: allAgents.map((id, index) => ({
+          id, tokens: [100, 0, 0, 200, 300][index], input: [80, 0, 0, 150, 250][index], cached: 0,
+        })),
+        days: Array.from({ length: 7 }, (_, i) => ({ day: `2026-11-${14 + i}`, tokens: i === 6 ? 600 : 0 })),
+        records: [
+          { day: '2026-11-20', deviceId: 'dev-a', accountId: 'codex-a', agent: 'codex', tokens: 100, input: 80, cached: 0 },
+          { day: '2026-11-20', deviceId: 'dev-a', accountId: 'opencode-a', agent: 'opencode', tokens: 200, input: 150, cached: 0 },
+          { day: '2026-11-20', deviceId: 'dev-a', accountId: 'hermes-a', agent: 'hermes', tokens: 300, input: 250, cached: 0 },
+        ],
+      },
+      quota: {
+        updatedAt,
+        agents: [
+          { id: 'codex', windows: [{ label: 'Weekly', percent: 0.2, resetsAt: null }] },
+          { id: 'zcode', windows: [{ label: 'Weekly', percent: 0.1, resetsAt: null }] },
+        ],
+        entries: [
+          { agent: 'codex', accountId: 'codex-a', accountLabel: 'Codex', deviceId: 'dev-a', updatedAt, windows: [{ label: 'Weekly', percent: 0.2, resetsAt: null }] },
+        ],
+      },
+    }
+    await writeFile(file, JSON.stringify(snapshot), { mode: 0o600 })
+    const auth = { Authorization: `Bearer ${key}` }
+    const current = await fetch(url + '?v=3', { headers: { ...auth, 'X-CodeBurn-Widget-Version': '3' } }).then(r => r.json())
+    assert.deepEqual(current.usage.agents.map(agent => agent.id), allAgents)
+    assert.equal(current.usage.agents.find(agent => agent.id === 'hermes').tokens, 300)
+    assert.equal(current.usage.days.at(-1).tokens, 600)
+    assert.equal(current.usage.records.some(record => record.agent === 'hermes'), true)
+    assert.equal(current.quota.entries.some(entry => entry.agent === 'hermes'), false)
+
+    const previous = await fetch(url + '?v=2', { headers: auth }).then(r => r.json())
+    assert.deepEqual(previous.usage.agents.map(agent => agent.id), ['codex', 'zcode', 'antigravity', 'opencode'])
+    assert.equal(previous.usage.records.some(record => record.agent === 'hermes'), false)
+    assert.equal(previous.usage.days.at(-1).tokens, 300)
+
+    const legacy = await fetch(url, { headers: auth }).then(r => r.json())
+    assert.deepEqual(legacy.usage.agents.map(agent => agent.id), ['codex', 'zcode', 'antigravity'])
+    assert.equal(legacy.usage.days.at(-1).tokens, 100)
+    assert.equal(legacy.usage.records.some(record => record.agent === 'opencode' || record.agent === 'hermes'), false)
+
+    const usage = await fetch(base + '/codeburn-usage?v=2', { headers: auth }).then(r => r.json())
+    assert.deepEqual(usage.agents.map(agent => agent.id), ['codex', 'zcode', 'antigravity', 'opencode'])
+
+    // A snapshot written before Hermes support stays readable and is normalized
+    // for v3 clients with a zero Hermes row instead of rejecting the refresh.
+    const oldAgents = allAgents.slice(0, 4)
+    await writeFile(file, JSON.stringify({
+      ...snapshot,
+      usage: {
+        ...snapshot.usage,
+        agents: snapshot.usage.agents.slice(0, 4),
+        records: snapshot.usage.records.filter(record => record.agent !== 'hermes'),
+        days: snapshot.usage.days.map(day => ({ ...day, tokens: day.day === '2026-11-20' ? 300 : 0 })),
+      },
+    }), { mode: 0o600 })
+    const normalized = await fetch(url + '?v=3', { headers: auth }).then(r => r.json())
+    assert.deepEqual(normalized.usage.agents.map(agent => agent.id), allAgents)
+    assert.equal(normalized.usage.agents.find(agent => agent.id === 'hermes').tokens, 0)
+    assert.equal(normalized.usage.days.at(-1).tokens, 300)
+    assert.deepEqual(oldAgents, ['codex', 'zcode', 'antigravity', 'opencode'])
+  } finally {
+    if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})

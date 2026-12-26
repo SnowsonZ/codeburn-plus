@@ -152,7 +152,7 @@ it('reports cached token reads and writes in default totals and sorts', async ()
   await act(async () => {})
   expect(container.querySelector('.sessions-summary')).toHaveTextContent('1.3K tokens')
   expect(container.querySelector('.sessions-summary')).toHaveTextContent('input + output 420 · cache read 800 · cache write 30')
-  expect(container.querySelector('.sessions-summary')).toHaveAttribute('title', expect.stringContaining('Codex, ZCode and Antigravity'))
+  expect(container.querySelector('.sessions-summary')).toHaveAttribute('title', expect.stringContaining('Codex, ZCode, Antigravity, OpenCode and Hermes Agent'))
   expect(container.querySelectorAll('.session-row')[0]).toHaveTextContent('cache/heavy')
 })
 

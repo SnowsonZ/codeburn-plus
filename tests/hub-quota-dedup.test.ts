@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { dedupeQuotaSnapshots } from '../src/hub/quota-dedup.js'
 import type { QuotaSnapshotRecord } from '../src/hub/types.js'
-import { buildWidgetSnapshotV2, filterWidgetSnapshotV2 } from '../src/hub/widget-snapshot-v2.js'
+import { buildWidgetSnapshotV2, filterWidgetSnapshotV2, projectWidgetSnapshotForClientVersion, WIDGET_AGENTS } from '../src/hub/widget-snapshot-v2.js'
 
 function snap(overrides: Partial<QuotaSnapshotRecord> = {}): QuotaSnapshotRecord {
   return {
@@ -57,6 +57,51 @@ describe('OpenCode widget coverage', () => {
       accountId: 'opencode-aaaaaaaaaaaa', windows: ordered,
     })
     expect(snapshot.quota.agents.find(agent => agent.id === 'opencode')?.windows).toEqual(ordered)
+  })
+})
+
+describe('Hermes widget coverage', () => {
+  it('counts Hermes usage and projects it out for legacy clients without a Hermes quota row', () => {
+    const now = new Date('2026-12-19T12:00:00.000Z')
+    const session = (id: string, provider: string, inputTokens: number, cacheReadInputTokens: number, outputTokens: number, reasoningTokens = 0) => ({
+      sessionId: id, firstTimestamp: '2026-12-19T10:00:00.000Z', lastTimestamp: '2026-12-19T10:00:00.000Z',
+      device: { id: 'dev-mbp', name: 'MBP' }, account: { id: `${provider}-account`, provider, label: provider },
+      turns: [{ timestamp: '2026-12-19T10:00:00.000Z', assistantCalls: [
+        { provider, timestamp: '2026-12-19T10:00:00.000Z', usage: { inputTokens, outputTokens, reasoningTokens, cacheReadInputTokens } },
+      ] }],
+    }) as never
+    const snapshot = buildWidgetSnapshotV2({
+      sessions: [
+        session('hermes', 'hermes', 100, 40, 20, 99),
+        session('opencode', 'opencode', 30, 15, 5),
+      ],
+      devices: [],
+      quotaSnapshots: [snap({
+        provider: 'hermes', accountId: 'hermes-account', accountLabel: 'Hermes Agent',
+        primary: { label: 'Weekly', percent: 0.5, resetsAt: null }, updatedAt: now.toISOString(),
+      })],
+      now,
+    })
+    expect(WIDGET_AGENTS).toEqual(['codex', 'zcode', 'antigravity', 'opencode', 'hermes'])
+    expect(snapshot.usage.agents.find(agent => agent.id === 'hermes')).toEqual({ id: 'hermes', tokens: 160, input: 140, cached: 40 })
+    expect(snapshot.usage.records.find(record => record.agent === 'hermes')).toMatchObject({
+      day: '2026-12-19', deviceId: 'dev-mbp', accountId: 'hermes-account', tokens: 160, input: 140, cached: 40,
+    })
+    expect(snapshot.usage.days.at(-1)?.tokens).toBe(210)
+    expect(snapshot.quota.entries.some(entry => entry.agent === 'hermes')).toBe(false)
+    expect(snapshot.quota.agents.some(agent => agent.id === 'hermes')).toBe(false)
+
+    const previous = projectWidgetSnapshotForClientVersion(snapshot, 2)
+    expect(previous.usage.agents.map(agent => agent.id)).toEqual(['codex', 'zcode', 'antigravity', 'opencode'])
+    expect(previous.usage.records.some(record => record.agent === 'hermes')).toBe(false)
+    expect(previous.usage.days.at(-1)?.tokens).toBe(50)
+
+    const legacy = projectWidgetSnapshotForClientVersion(snapshot, 1)
+    expect(legacy.usage.agents.map(agent => agent.id)).toEqual(['codex', 'zcode', 'antigravity'])
+    expect(legacy.usage.records).toEqual([])
+    expect(legacy.usage.days.at(-1)?.tokens).toBe(0)
+
+    expect(projectWidgetSnapshotForClientVersion(snapshot, 3).usage.agents.map(agent => agent.id)).toEqual(WIDGET_AGENTS)
   })
 })
 

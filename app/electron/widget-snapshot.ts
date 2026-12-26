@@ -6,7 +6,7 @@ import { atomicWriteSecureFile, readSecureFile } from './quota/security'
 import type { QuotaProvider, QuotaWindow } from './quota/types'
 
 export const WIDGET_EXTENSION_ID = 'local.codeburn.bigmodel.widgets'
-export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity', 'opencode'] as const
+export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity', 'opencode', 'hermes'] as const
 export const WIDGET_QUOTA_AGENTS = ['codex', 'zcode'] as const
 const PROBE_INTERVAL_MS = 30_000
 const SNAPSHOT_INTERVAL_MS = 5 * 60_000
@@ -500,7 +500,7 @@ export function buildWidgetSnapshotV2(params: {
     }
   }
 
-  // Local usage records from the 3 provider reports across the 7-day window
+  // Local usage records from the provider reports across the 7-day window
   const reportMaps = reports.map(reportDays)
   for (let i = 0; i < WIDGET_AGENTS.length; i++) {
     const agent = WIDGET_AGENTS[i]!

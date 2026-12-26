@@ -21,28 +21,31 @@ describe('desktop widget usage snapshot', () => {
       report(usage('2026-11-15', 25, 75), usage('2026-11-20', 500, 100)),
       report(),
       report(usage('2026-11-20', 30, 90)),
+      report(usage('2026-11-20', 200, 400)),
     ], now)
     expect(snapshot?.agents).toEqual([
       { id: 'codex', tokens: 520, input: 500, cached: 300 },
       { id: 'zcode', tokens: 720, input: 700, cached: 100 },
       { id: 'antigravity', tokens: 0, input: 0, cached: 0 },
       { id: 'opencode', tokens: 240, input: 220, cached: 90 },
+      { id: 'hermes', tokens: 720, input: 700, cached: 400 },
     ])
     expect(snapshot?.days).toHaveLength(7)
     expect(snapshot?.days[0]).toEqual({ day: '2026-11-14', tokens: 0 })
     expect(snapshot?.days[1]).toEqual({ day: '2026-11-15', tokens: 220 })
-    expect(snapshot?.days[6]).toEqual({ day: '2026-11-20', tokens: 1480 })
+    expect(snapshot?.days[6]).toEqual({ day: '2026-11-20', tokens: 2200 })
   })
 
   it('rejects a partial or stale CodeBurn scan', () => {
-    expect(makeWidgetUsage([report(), { ...report(), hydration: { complete: false } }, report(), report()], now)).toBeNull()
-    expect(makeWidgetUsage([report(), report(), { ...report(), stale: true }, report()], now)).toBeNull()
+    expect(makeWidgetUsage([report(), { ...report(), hydration: { complete: false } }, report(), report(), report()], now)).toBeNull()
+    expect(makeWidgetUsage([report(), report(), { ...report(), stale: true }, report(), report()], now)).toBeNull()
   })
 
   it('preserves missing counts as unknown even if other agents reported usage', () => {
     const snapshot = makeWidgetUsage([
       report(usage('2026-11-20')),
       report({ date: '2026-11-20', calls: 3, inputTokens: 500 }),
+      report(),
       report(),
       report(),
     ], now)
@@ -371,6 +374,54 @@ it('merges mirrored remote devices, usage records, and deduplicated multi-accoun
       const sharedZcode = snapshot.quota.entries.find((e: { agent: string; accountId: string }) =>
         e.agent === 'zcode' && e.accountId === 'zcode:local1')
       expect(sharedZcode?.deviceIds).toEqual(['home-intel', 'local'])
+    })
+  } finally {
+    stop()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+it('includes Hermes usage from local reports and mirrored daily entries without adding a Hermes quota row', async () => {
+  const { writeFile } = await import('node:fs/promises')
+  const home = await mkdtemp(path.join(os.tmpdir(), 'codeburn-widget-hermes-'))
+  const container = path.join(home, 'Library', 'Containers', WIDGET_EXTENSION_ID, 'Data')
+  const destination = path.join(container, 'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
+  const mirrorsDir = path.join(home, '.cache', 'codeburn', 'mirrors')
+  const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(v => String(v).padStart(2, '0')).join('-')
+  await mkdir(container, { recursive: true })
+  await mkdir(path.join(mirrorsDir, 'home-hermes'), { recursive: true })
+  await writeFile(path.join(mirrorsDir, 'devices-meta.json'), JSON.stringify({
+    version: 1,
+    devices: { 'home-hermes': { id: 'home-hermes', name: 'home', online: true, lastSyncAt: now.toISOString(),
+      accounts: [{ id: 'zcode-remote', provider: 'zcode', label: 'Remote ZCode' }] } },
+    cursors: {},
+  }))
+  await writeFile(path.join(mirrorsDir, 'home-hermes', 'daily.json'), JSON.stringify([{
+    date: today,
+    providers: { hermes: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 4, cacheWriteTokens: 0 } },
+  }]))
+  const reports = WIDGET_AGENTS.map(id => id === 'hermes'
+    ? report(usage(today, 123, 45))
+    : report())
+  const readUsage = vi.fn(async (args: string[]) => {
+    if (args[0] === '_widget-mirror-today') return { day: today, records: [] }
+    return reports[WIDGET_AGENTS.indexOf(args[args.indexOf('--provider') + 1] as typeof WIDGET_AGENTS[number])]
+  })
+  const readQuota = vi.fn(async () => WIDGET_QUOTA_AGENTS.map(provider => ({
+    provider, connection: 'connected' as const,
+    primary: { label: 'Weekly', percent: 0, resetsAt: null }, details: [], planLabel: null, footerLines: [],
+  })))
+  const stop = startWidgetSnapshots(home, readUsage, readQuota, { now: () => now, mirrorsDir })
+  try {
+    await vi.waitFor(async () => {
+      const snapshot = JSON.parse(await readFile(destination, 'utf8'))
+      expect(snapshot.usage.agents.find((a: { id: string }) => a.id === 'hermes')).toEqual({ id: 'hermes', tokens: 304, input: 282, cached: 49 })
+      expect(snapshot.usage.records).toEqual(expect.arrayContaining([
+        expect.objectContaining({ deviceId: 'local', agent: 'hermes', tokens: 288 }),
+        expect.objectContaining({ deviceId: 'home-hermes', agent: 'hermes', tokens: 16, input: 14, cached: 4 }),
+      ]))
+      expect(snapshot.usage.days.at(-1)?.tokens).toBe(304)
+      expect(snapshot.quota.agents.some((a: { id: string }) => a.id === 'hermes')).toBe(false)
     })
   } finally {
     stop()

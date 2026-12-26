@@ -6,7 +6,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const agentIds = ['codex', 'zcode', 'antigravity', 'opencode']
+const agentIds = ['codex', 'zcode', 'antigravity', 'opencode', 'hermes']
+const previousAgentIds = ['codex', 'zcode', 'antigravity', 'opencode']
 const legacyAgentIds = ['codex', 'zcode', 'antigravity']
 const quotaAgentIds = ['codex', 'zcode']
 const snapshotPath = join(homedir(), 'Library', 'Containers', 'local.codeburn.bigmodel.widgets', 'Data',
@@ -54,6 +55,13 @@ function sanitizeWindows(windows, agentId) {
 
 function hasEachAgent(rows, ids) {
   return rows.length === ids.length && ids.every(id => rows.filter(row => row?.id === id).length === 1)
+}
+
+function usageAgentIds(rows) {
+  if (hasEachAgent(rows, legacyAgentIds)) return legacyAgentIds
+  if (hasEachAgent(rows, previousAgentIds)) return previousAgentIds
+  if (hasEachAgent(rows, agentIds)) return agentIds
+  return null
 }
 
 function quotaAgentOrder(rows, version = 1) {
@@ -105,10 +113,16 @@ function count(value) {
 function usageFields(usage, version = 1) {
   if (!isDate(usage?.updatedAt) || !calendarDay(usage.day) ||
       !Array.isArray(usage.agents) || !Array.isArray(usage.days)) return null
-  const ids = hasEachAgent(usage.agents, legacyAgentIds) ? legacyAgentIds : agentIds
-  const agents = ids.map(id => {
+  const ids = usageAgentIds(usage.agents)
+  if (!ids) return null
+  // Older snapshots lack later agents. Normalize them to the current set with
+  // zero usage so quota/usage responses stay coherent for new clients, then
+  // project back down for clients that cannot decode newer agent ids.
+  const agents = agentIds.map(id => {
     const row = usage.agents.find(entry => entry?.id === id)
-    return { id, tokens: count(row?.tokens), input: count(row?.input), cached: count(row?.cached) }
+    return row
+      ? { id, tokens: count(row.tokens), input: count(row.input), cached: count(row.cached) }
+      : { id, tokens: 0, input: 0, cached: 0 }
   })
   const days = usage.days.slice(0, 7).filter(row => calendarDay(row?.day))
     .map(({ day, tokens }) => ({ day, tokens: count(tokens) }))
@@ -140,8 +154,7 @@ function committedSnapshot(snapshot) {
       snapshot.quota?.updatedAt !== snapshot.updatedAt) return null
   const usage = usageFields(snapshot.usage, version)
   const quota = quotaFields(snapshot.quota, version)
-  const legacyUsageAgents = hasEachAgent(snapshot.usage.agents, legacyAgentIds)
-  if (!usage || !quota || !(legacyUsageAgents || hasEachAgent(snapshot.usage.agents, agentIds)) ||
+  if (!usage || !quota || !usageAgentIds(snapshot.usage.agents) ||
       usage.agents.some(row => row.tokens === null || row.input === null || row.cached === null ||
         row.cached > row.input || row.input > row.tokens) ||
       snapshot.usage.days.length !== 7 || usage.days.length !== 7 || new Set(usage.days.map(row => row.day)).size !== 7 ||
@@ -264,12 +277,12 @@ function parseRoute(rawUrl) {
   }
 }
 
-function legacySnapshot(snapshot) {
+function projectSnapshot(snapshot, ids) {
   if (!snapshot) return snapshot
-  const legacy = new Set(legacyAgentIds)
-  const agents = legacyAgentIds.map(id => snapshot.usage.agents.find(agent => agent.id === id)).filter(Boolean)
+  const allowed = new Set(ids)
+  const agents = ids.map(id => snapshot.usage.agents.find(agent => agent.id === id)).filter(Boolean)
   const records = Array.isArray(snapshot.usage.records)
-    ? snapshot.usage.records.filter(record => legacy.has(record.agent)) : undefined
+    ? snapshot.usage.records.filter(record => allowed.has(record.agent)) : undefined
   let days = snapshot.usage.days
   if (records) {
     const totals = new Map(days.map(day => [day.day, 0]))
@@ -283,11 +296,19 @@ function legacySnapshot(snapshot) {
     usage: { ...snapshot.usage, agents, days, ...(records ? { records } : {}) },
     quota: {
       ...snapshot.quota,
-      agents: legacyAgentIds.map(id => snapshot.quota.agents.find(agent => agent.id === id)).filter(Boolean),
+      agents: ids.map(id => snapshot.quota.agents.find(agent => agent.id === id)).filter(Boolean),
       ...(Array.isArray(snapshot.quota.entries)
-        ? { entries: snapshot.quota.entries.filter(entry => legacy.has(entry.agent)) } : {}),
+        ? { entries: snapshot.quota.entries.filter(entry => allowed.has(entry.agent)) } : {}),
     },
   }
+}
+
+function previousSnapshot(snapshot) {
+  return projectSnapshot(snapshot, previousAgentIds)
+}
+
+function legacySnapshot(snapshot) {
+  return projectSnapshot(snapshot, legacyAgentIds)
 }
 
 export function quotaServer(accessKey, file = snapshotPath) {
@@ -320,10 +341,18 @@ export function quotaServer(accessKey, file = snapshotPath) {
     }
     const raw = committedSnapshot(await readSnapshot(file).catch(() => null))
     const filtered = filterSnapshot(raw, route.device, route.account)
-    // Scriptable builds before OpenCode support validate exactly three agents.
-    // They keep receiving a three-agent projection until their script is updated.
-    const modernClient = request.headers['x-codeburn-widget-version'] === '2' || route.version === '2'
-    const snapshot = modernClient ? filtered : legacySnapshot(filtered)
+    // Scriptable protocol versions:
+    //   3 = Hermes-aware five agents (current)
+    //   2 = OpenCode-era four agents (Hermes projected out)
+    //   1 = original pre-OpenCode three agents (OpenCode + Hermes projected out)
+    const rawHeader = request.headers['x-codeburn-widget-version']
+    const headerVersion = Number(Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)
+    const queryVersion = route.version === undefined ? NaN : Number(route.version)
+    const clientVersion = Number.isFinite(headerVersion) && headerVersion > 0
+      ? headerVersion
+      : Number.isFinite(queryVersion) && queryVersion > 0 ? queryVersion : 1
+    const snapshot = clientVersion >= 3 ? filtered
+      : clientVersion === 2 ? previousSnapshot(filtered) : legacySnapshot(filtered)
     const body = route.pathname === '/codeburn-snapshot' ? snapshot
       : route.pathname === '/codeburn-quota' ? snapshot?.quota : snapshot?.usage
     if (!body) return send(503, { error: route.pathname === '/codeburn-quota' ? 'quota_unavailable'
