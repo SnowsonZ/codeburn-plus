@@ -142,11 +142,15 @@ function modelUsageCall(entry: PiEntry, source: SessionSource, sessionId: string
 }
 
 function getPiSessionsDir(override?: string): string {
-  return override ?? join(homedir(), '.pi', 'agent', 'sessions')
+  if (override) return override
+  const agentDir = process.env['PI_CODING_AGENT_DIR']?.trim()
+  return agentDir ? join(agentDir, 'sessions') : join(homedir(), '.pi', 'agent', 'sessions')
 }
 
 function getOmpSessionsDir(override?: string): string {
-  return override ?? join(homedir(), '.omp', 'agent', 'sessions')
+  if (override) return override
+  const agentDir = process.env['PI_CODING_AGENT_DIR']?.trim()
+  return agentDir ? join(agentDir, 'sessions') : join(homedir(), '.omp', 'agent', 'sessions')
 }
 
 // OMP can write a fixed-width title metadata line (`type: "title"`) before the

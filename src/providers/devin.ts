@@ -1,9 +1,10 @@
 import { existsSync } from "fs";
 import { readdir, stat } from "fs/promises";
-import { basename, join } from "path";
+import { basename, dirname, join } from "path";
 import { homedir } from "os";
 
 import { calculateCost, getShortModelName } from "../models.js";
+import { discoverOrcaDevinCliDirs } from "../orca-paths.js";
 import { isSqliteBusyError, openDatabase } from "../sqlite.js";
 import type {
   ProbeRoot,
@@ -156,13 +157,9 @@ type DevinUsage = {
   cacheReadInputTokens: number;
 };
 
-const DEFAULT_DEVIN_CLI_DIR = join(
-  homedir(),
-  ".local",
-  "share",
-  "devin",
-  "cli",
-);
+function defaultDevinCliDir(): string {
+  return join(homedir(), ".local", "share", "devin", "cli");
+}
 
 const DEFAULT_MODEL_NAME = "devin";
 const DEVIN_PROVIDER_NAME = "devin";
@@ -766,8 +763,14 @@ function discoverDbSessions(dbPath: string): SessionSource[] | null {
   }
 }
 
-function resolveDevinCliDir(override?: string): string {
-  return override && override.trim() ? override : DEFAULT_DEVIN_CLI_DIR;
+function resolveDevinCliDirs(override?: string): Promise<string[]> {
+  if (override && override.trim()) return Promise.resolve([override]);
+  // Orca managed Devin accounts point XDG_DATA_HOME at
+  // <orca data>/managed-data-accounts/devin/<id>/data, so sessions live under
+  // <...>/devin/cli in addition to the system-default ~/.local/share/devin/cli.
+  return discoverOrcaDevinCliDirs().then(orcaDirs => [
+    ...new Set([defaultDevinCliDir(), ...orcaDirs]),
+  ]);
 }
 
 function getDevinDiscoveryRoots(cliDir: string): {
@@ -781,15 +784,60 @@ function getDevinDiscoveryRoots(cliDir: string): {
 }
 
 export function createDevinProvider(cliDir?: string): Provider {
-  const resolvedCliDir = resolveDevinCliDir(cliDir);
-  const { transcriptsDir, sessionsDbPath } =
-    getDevinDiscoveryRoots(resolvedCliDir);
-  let sessionMetadata: Map<string, DevinSessionMetadata> | null = null;
+  const explicitCliDir = cliDir && cliDir.trim() ? cliDir : undefined;
+  const metadataByCliDir = new Map<string, Map<string, DevinSessionMetadata>>();
 
-  const getSessionMetadata = () => {
-    if (!sessionMetadata) sessionMetadata = loadSessionMetadata(sessionsDbPath);
-    return sessionMetadata;
+  const getSessionMetadata = (dir: string): Map<string, DevinSessionMetadata> => {
+    let metadata = metadataByCliDir.get(dir);
+    if (!metadata) {
+      metadata = loadSessionMetadata(getDevinDiscoveryRoots(dir).sessionsDbPath);
+      metadataByCliDir.set(dir, metadata);
+    }
+    return metadata;
   };
+
+  const discoverFromCliDir = async (dir: string): Promise<SessionSource[]> => {
+    const { transcriptsDir, sessionsDbPath } = getDevinDiscoveryRoots(dir);
+    // Transcripts are export-only snapshots of what sessions.db holds, so
+    // they are read only when the database cannot be.
+    const dbSources = discoverDbSessions(sessionsDbPath);
+    if (dbSources) return dbSources;
+
+    const entries = await readdir(transcriptsDir).catch(() => []);
+    const metadata = getSessionMetadata(dir);
+    const sources: SessionSource[] = [];
+
+    for (const entry of entries) {
+      if (!entry.endsWith(".json")) continue;
+
+      const filePath = join(transcriptsDir, entry);
+      const pathStats = await stat(filePath).catch(() => null);
+
+      if (!pathStats?.isFile()) continue;
+
+      const session = metadata.get(basename(filePath, ".json")) ?? null;
+      if (session?.hidden) continue;
+
+      const tmpSource: SessionSource = {
+        path: filePath,
+        project: DEVIN_PROVIDER_NAME,
+        provider: DEVIN_PROVIDER_NAME,
+      };
+
+      const project = getProjectName(tmpSource, session);
+
+      sources.push({
+        path: filePath,
+        project,
+        provider: DEVIN_PROVIDER_NAME,
+      });
+    }
+
+    return sources;
+  };
+
+  const cliDirs = async (): Promise<string[]> =>
+    resolveDevinCliDirs(explicitCliDir);
 
   return {
     name: DEVIN_PROVIDER_NAME,
@@ -804,48 +852,27 @@ export function createDevinProvider(cliDir?: string): Provider {
     },
 
     async probeRoots(): Promise<ProbeRoot[]> {
-      return [
-        { path: transcriptsDir, label: "transcripts" },
-        { path: sessionsDbPath, label: "sessions.db" },
-      ];
+      const roots: ProbeRoot[] = [];
+      for (const dir of await cliDirs()) {
+        const { transcriptsDir, sessionsDbPath } = getDevinDiscoveryRoots(dir);
+        roots.push(
+          { path: transcriptsDir, label: "transcripts" },
+          { path: sessionsDbPath, label: "sessions.db" },
+        );
+      }
+      return roots;
     },
 
     async discoverSessions(): Promise<SessionSource[]> {
-      // Transcripts are export-only snapshots of what sessions.db holds, so
-      // they are read only when the database cannot be.
-      const dbSources = discoverDbSessions(sessionsDbPath);
-      if (dbSources) return dbSources;
-
-      const entries = await readdir(transcriptsDir).catch(() => []);
-      const metadata = getSessionMetadata();
+      const seen = new Set<string>();
       const sources: SessionSource[] = [];
-
-      for (const entry of entries) {
-        if (!entry.endsWith(".json")) continue;
-
-        const filePath = join(transcriptsDir, entry);
-        const pathStats = await stat(filePath).catch(() => null);
-
-        if (!pathStats?.isFile()) continue;
-
-        const session = metadata.get(basename(filePath, ".json")) ?? null;
-        if (session?.hidden) continue;
-
-        const tmpSource: SessionSource = {
-          path: filePath,
-          project: DEVIN_PROVIDER_NAME,
-          provider: DEVIN_PROVIDER_NAME,
-        };
-
-        const project = getProjectName(tmpSource, session);
-
-        sources.push({
-          path: filePath,
-          project,
-          provider: DEVIN_PROVIDER_NAME,
-        });
+      for (const dir of await cliDirs()) {
+        for (const source of await discoverFromCliDir(dir)) {
+          if (seen.has(source.path)) continue;
+          seen.add(source.path);
+          sources.push(source);
+        }
       }
-
       return sources;
     },
 
@@ -854,10 +881,14 @@ export function createDevinProvider(cliDir?: string): Provider {
       seenKeys: Set<string>,
     ): SessionParser {
       return source.path.endsWith(".json")
-        ? new DevinSessionParser(source, seenKeys, getSessionMetadata())
+        ? new DevinSessionParser(
+            source,
+            seenKeys,
+            getSessionMetadata(dirname(dirname(source.path))),
+          )
         : new DevinDbSessionParser(source, seenKeys);
     },
   };
 }
 
-export const devin = createDevinProvider(DEFAULT_DEVIN_CLI_DIR);
+export const devin = createDevinProvider();

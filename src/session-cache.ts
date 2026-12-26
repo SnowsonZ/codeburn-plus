@@ -339,6 +339,8 @@ export const PROVIDER_ENV_VARS: Record<string, string[]> = {
   goose: ['XDG_DATA_HOME', 'GOOSE_PATH_ROOT'],
   grok: ['GROK_HOME'],
   grokbot: ['CODEBURN_GROKBOT_DIR', 'APPDATA'],
+  pi: ['PI_CODING_AGENT_DIR'],
+  omp: ['PI_CODING_AGENT_DIR'],
   crush: ['XDG_DATA_HOME', 'CRUSH_GLOBAL_DATA', 'LOCALAPPDATA'],
   warp: ['WARP_DB_PATH', 'XDG_STATE_HOME', 'LOCALAPPDATA'],
   antigravity: ['CODEBURN_CACHE_DIR'],

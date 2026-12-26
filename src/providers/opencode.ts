@@ -2,6 +2,7 @@ import { join } from 'path'
 import { homedir } from 'os'
 
 import { getShortModelName, ownValue } from '../models.js'
+import { discoverOrcaOpenCodeDataDirs } from '../orca-paths.js'
 import { discoverSqliteSessions, createSqliteSessionParser, type SqliteProviderConfig } from './sqlite-session-parser.js'
 import { discoverOpenCodeFileSessions, createOpenCodeFileSessionParser } from './opencode-file-parser.js'
 import type { Provider, ProbeRoot, SessionSource, SessionParser } from './types.js'
@@ -59,6 +60,19 @@ export function createOpenCodeProvider(dataDir?: string): Provider {
   const sqliteConfig = getSqliteConfig(dataDir)
   const resolvedDataDir = getDataDir(dataDir)
 
+  // Orca managed OpenCode accounts point XDG_DATA_HOME at
+  // <orca data>/managed-data-accounts/opencode/<id>/data, so sessions land in
+  // <...>/data/opencode rather than ~/.local/share/opencode.
+  const dataDirs = async (): Promise<string[]> => {
+    if (dataDir !== undefined) return [resolvedDataDir]
+    return [...new Set([resolvedDataDir, ...await discoverOrcaOpenCodeDataDirs()])]
+  }
+
+  const dataDirFromSource = (sourcePath: string): string | undefined => {
+    const match = /^(.*?)[\\/]storage[\\/]session[\\/]/.exec(sourcePath)
+    return match?.[1]
+  }
+
   return {
     name: 'opencode',
     displayName: 'OpenCode',
@@ -82,18 +96,29 @@ export function createOpenCodeProvider(dataDir?: string): Provider {
     // (opencode*.db) live under this one data dir, resolved via OPENCODE_DATA_DIR
     // or XDG_DATA_HOME the same way discoverSessions does.
     async probeRoots(): Promise<ProbeRoot[]> {
-      return [{ path: resolvedDataDir, label: 'data' }]
+      return (await dataDirs()).map(path => ({ path, label: 'data' }))
     },
 
     async discoverSessions(): Promise<SessionSource[]> {
-      const fileSessions = await discoverOpenCodeFileSessions(resolvedDataDir, 'opencode')
-      const sqliteSessions = await discoverSqliteSessions(sqliteConfig)
-      return [...fileSessions, ...sqliteSessions]
+      const dirs = await dataDirs()
+      const fileSessions = (
+        await Promise.all(dirs.map(dir => discoverOpenCodeFileSessions(dir, 'opencode')))
+      ).flat()
+      const sqliteSessions = (
+        await Promise.all(dirs.map(dir => discoverSqliteSessions({ ...sqliteConfig, dbDir: dir })))
+      ).flat()
+      const seen = new Set<string>()
+      return [...fileSessions, ...sqliteSessions].filter(source => {
+        if (seen.has(source.path)) return false
+        seen.add(source.path)
+        return true
+      })
     },
 
     createSessionParser(source: SessionSource, seenKeys: Set<string>): SessionParser {
       if (source.path.endsWith('.json')) {
-        return createOpenCodeFileSessionParser(source, seenKeys, resolvedDataDir, 'opencode')
+        const sourceDataDir = dataDirFromSource(source.path) ?? resolvedDataDir
+        return createOpenCodeFileSessionParser(source, seenKeys, sourceDataDir, 'opencode')
       }
       return createSqliteSessionParser(source, seenKeys, sqliteConfig)
     },

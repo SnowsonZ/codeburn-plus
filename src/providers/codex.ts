@@ -12,9 +12,10 @@ import { findRawObjectField, getRawObjectFieldWindow } from '../codex-jsonl-fiel
 import { normalizeContentBlocks } from '../content-utils.js'
 import { estimateTokensFromChars } from '../token-estimate.js'
 import { wslHomes } from '../wsl.js'
+import { discoverOrcaCodexHomes } from '../orca-paths.js'
 import type { ToolCall } from '../types.js'
 import type { Provider, ProbeRoot, SessionSource, SessionParser, ParsedProviderCall } from './types.js'
-import { defaultBilledCodexHome, defaultLauncherRoots, FIRST_LINE_READ_CAP, isNestedLauncherCodexHome, isRolloutFileName, listRolloutSessionIds, rolloutFileSessionId, rolloutStem, sameCodexHome } from '../launcher-homes.js'
+import { defaultBilledCodexHome, defaultLauncherRoots, FIRST_LINE_READ_CAP, isNestedLauncherCodexHome, isRolloutFileName, listRolloutSessionIds, rolloutFileIdentity, rolloutFileSessionId, rolloutStem, sameCodexHome } from '../launcher-homes.js'
 
 const modelDisplayNames: Record<string, string> = {
   'codex-auto-review': 'Codex Auto Review',
@@ -1780,6 +1781,97 @@ function dropOverlappingNestSources(sources: SessionSource[], billedHome: string
   })
 }
 
+type CodexSourceIdentity = {
+  threadId?: string
+  sessionId?: string
+  fileId?: string
+}
+
+async function codexSourceIdentity(source: SessionSource): Promise<CodexSourceIdentity> {
+  const parsed = rolloutFileIdentity(source.path)
+  const info = await stat(source.path).catch(() => null)
+  return {
+    ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+    ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
+    ...(info ? { fileId: `${info.dev}:${info.ino}` } : {}),
+  }
+}
+
+type CodexIdentityIndex = {
+  threadIds: Set<string>
+  sessionIds: Set<string>
+  sessionIdsWithoutThread: Set<string>
+  fileIds: Set<string>
+}
+
+async function buildCodexIdentityIndex(sources: SessionSource[]): Promise<CodexIdentityIndex> {
+  const index: CodexIdentityIndex = {
+    threadIds: new Set(),
+    sessionIds: new Set(),
+    sessionIdsWithoutThread: new Set(),
+    fileIds: new Set(),
+  }
+  for (const source of sources) {
+    const identity = await codexSourceIdentity(source)
+    if (identity.threadId) index.threadIds.add(identity.threadId)
+    else if (identity.sessionId) index.sessionIdsWithoutThread.add(identity.sessionId)
+    if (identity.sessionId) index.sessionIds.add(identity.sessionId)
+    if (identity.fileId) index.fileIds.add(identity.fileId)
+  }
+  return index
+}
+
+/**
+ * Drop sessions from Orca-managed Codex homes that already exist in the
+ * primary/CODEX_HOME tree. Codex can hardlink or copy the same rollout into
+ * both stores; the rollout thread id is the stable file identity (subagent
+ * rollouts share a parent session_id, so session_id alone is too coarse).
+ * When a legacy rollout has no `payload.id`, fall back to session_id.
+ */
+async function dropOrcaDuplicateSources(
+  groups: Array<{ home: string; sources: SessionSource[] }>,
+  referenceSources: SessionSource[],
+): Promise<SessionSource[]> {
+  if (groups.length === 0) return []
+  const reference = await buildCodexIdentityIndex(referenceSources)
+  const accepted: SessionSource[] = []
+  const seenOrcaFileIds = new Set<string>()
+  const seenOrcaThreadIds = new Set<string>()
+  const seenOrcaSessionIds = new Set<string>()
+
+  for (const group of groups) {
+    const groupIdentities: CodexSourceIdentity[] = []
+    const groupFileIds = new Set<string>()
+    for (const source of group.sources) {
+      const identity = await codexSourceIdentity(source)
+      const duplicateOfReference =
+        (identity.fileId !== undefined && reference.fileIds.has(identity.fileId)) ||
+        (identity.threadId !== undefined && (
+          reference.threadIds.has(identity.threadId) ||
+          reference.sessionIdsWithoutThread.has(identity.threadId)
+        )) ||
+        (identity.threadId === undefined && identity.sessionId !== undefined &&
+          reference.sessionIds.has(identity.sessionId))
+      const duplicateOfOtherOrcaHome =
+        (identity.fileId !== undefined && seenOrcaFileIds.has(identity.fileId)) ||
+        (identity.threadId !== undefined && seenOrcaThreadIds.has(identity.threadId)) ||
+        (identity.threadId === undefined && identity.sessionId !== undefined &&
+          seenOrcaSessionIds.has(identity.sessionId))
+      if (duplicateOfReference || duplicateOfOtherOrcaHome) continue
+      if (identity.fileId !== undefined && groupFileIds.has(identity.fileId)) continue
+      if (identity.fileId !== undefined) groupFileIds.add(identity.fileId)
+      accepted.push(source)
+      groupIdentities.push(identity)
+    }
+    for (const identity of groupIdentities) {
+      if (identity.fileId) seenOrcaFileIds.add(identity.fileId)
+      if (identity.threadId) seenOrcaThreadIds.add(identity.threadId)
+      else if (identity.sessionId) seenOrcaSessionIds.add(identity.sessionId)
+    }
+  }
+  return accepted
+}
+
 export function createCodexProvider(
   codexDir?: string,
   opts?: { primaryDir?: string; launcherRoots?: string[] },
@@ -1804,6 +1896,15 @@ export function createCodexProvider(
   // Resolved lazily: `codex` is built at import and WSL probing spawns wsl.exe.
   const wslCodexDirs = (): string[] =>
     codexDir ? [] : wslHomes().map(home => join(home, '.codex'))
+  // Orca launches Codex with a runtime home under its own Application Support
+  // directory (and can keep managed accounts under codex-accounts). These trees
+  // may overlap ~/.codex via hardlinks/copies, so discover them and drop
+  // sessions already billed by the primary/CODEX_HOME tree.
+  const orcaCodexHomes = async (): Promise<string[]> => {
+    const excluded = [dir, primaryDir, ...wslCodexDirs()]
+    const homes = await discoverOrcaCodexHomes()
+    return homes.filter(home => !excluded.some(existing => sameCodexHome(home, existing)))
+  }
 
   return {
     name: 'codex',
@@ -1822,11 +1923,12 @@ export function createCodexProvider(
 
     // Trees discoverSessions actually walks. Honors CODEX_HOME; when the
     // production singleton scans nest + billed home, both appear here, plus
-    // each WSL home's ~/.codex.
+    // each Orca Codex home and each WSL home's ~/.codex.
     async probeRoots(): Promise<ProbeRoot[]> {
       if (duplicateHome) return []
       const local = scanBoth ? [...rootsFor(primaryDir), ...rootsFor(dir)] : rootsFor(dir)
-      return [...local, ...wslCodexDirs().flatMap(rootsFor)]
+      const orcaRoots = (await orcaCodexHomes()).flatMap(rootsFor)
+      return [...local, ...orcaRoots, ...wslCodexDirs().flatMap(rootsFor)]
     },
 
     async discoverSessions(): Promise<SessionSource[]> {
@@ -1846,7 +1948,14 @@ export function createCodexProvider(
       } else {
         local = dropOverlappingNestSources(sources, primaryDir)
       }
-      return [...local, ...wslSources]
+      const referenceSources = [...local, ...wslSources]
+      const orcaGroups: Array<{ home: string; sources: SessionSource[] }> = []
+      for (const home of await orcaCodexHomes()) {
+        const discovered = await discoverSessionsInDir(home)
+        if (discovered.length > 0) orcaGroups.push({ home, sources: discovered })
+      }
+      const orcaSources = await dropOrcaDuplicateSources(orcaGroups, referenceSources)
+      return [...local, ...wslSources, ...orcaSources]
     },
 
     createSessionParser(source: SessionSource, seenKeys: Set<string>): SessionParser {

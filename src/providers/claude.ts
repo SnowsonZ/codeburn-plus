@@ -8,6 +8,7 @@ import type { Provider, ProbeRoot, SessionSource, SessionParser } from './types.
 import { calculateCost, getShortModelName } from '../models.js'
 import { readConfig } from '../config.js'
 import { FS_SCAN_CONCURRENCY, mapWithConcurrency, readSessionLines } from '../fs-utils.js'
+import { discoverOrcaClaudeConfigDirs, orcaClaudeProfileLabel } from '../orca-paths.js'
 import { wslHomes } from '../wsl.js'
 
 export type ClaudeConfigSource = {
@@ -53,6 +54,8 @@ const WSL_CONFIG_DIR = /^\\\\wsl(?:\$|\.localhost)\\([^\\/]+)[\\/](?:home[\\/])?
 function baseClaudeConfigLabel(path: string, siblings: string[]): string {
   const normalized = resolve(path)
   if (normalized === resolve(join(homedir(), '.claude'))) return 'Default Claude'
+  const orcaLabel = orcaClaudeProfileLabel(normalized)
+  if (orcaLabel) return orcaLabel
   // Every WSL root basenames to ".claude", so name them by distro instead of
   // letting makeUniqueLabels number them "claude 1", "claude 2" (#1059). Two
   // homes in the same distro would collide on the distro alone, so those also
@@ -94,7 +97,11 @@ export async function getClaudeConfigDirs(): Promise<string[]> {
   // CLAUDE_CONFIG_DIRS at a second Windows account still wants the sessions
   // Claude Code wrote inside their distro (#1059). Off-win32 this is empty.
   const wsl = wslHomes().map(home => join(home, '.claude'))
-  return dedupeResolved([...await configuredClaudeConfigDirs(), ...wsl])
+  // Orca managed Claude accounts set CLAUDE_CONFIG_DIR to
+  // <orca data>/claude-profiles/<account>/home. Additive like WSL so a user
+  // config/env override does not hide sessions launched by Orca's accounts.
+  const orca = await discoverOrcaClaudeConfigDirs()
+  return dedupeResolved([...await configuredClaudeConfigDirs(), ...orca, ...wsl])
 }
 
 async function configuredClaudeConfigDirs(): Promise<string[]> {

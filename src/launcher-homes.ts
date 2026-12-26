@@ -47,25 +47,43 @@ export function isNestedLauncherCodexHome(
 // session_meta first lines are ~22–27 KB; 8 KiB truncates them mid-JSON.
 export const FIRST_LINE_READ_CAP = 1024 * 1024
 
+export type RolloutFileIdentity = {
+  /** The rollout/thread UUID (`payload.id`), when present. */
+  threadId?: string
+  /** The root session id (`payload.session_id`), when present. */
+  sessionId?: string
+}
+
+/** Thread and session ids from the first `session_meta` line of a Codex
+ *  rollout file. Missing / unreadable files return an empty identity — callers
+ *  must not drop those. */
+export function rolloutFileIdentity(filePath: string): RolloutFileIdentity {
+  try {
+    const slice = readTextHeadSync(filePath, FIRST_LINE_READ_CAP)
+    if (slice.length === 0) return {}
+    const nl = slice.indexOf(0x0a)
+    // Hit the 1 MiB cap without a newline: incomplete, not a parseable id.
+    if (nl === -1 && slice.length === FIRST_LINE_READ_CAP) return {}
+    const line = (nl === -1 ? slice : slice.subarray(0, nl)).toString('utf8')
+    if (!line) return {}
+    const parsed: unknown = JSON.parse(line)
+    if (!parsed || typeof parsed !== 'object') return {}
+    const payload = (parsed as { payload?: { id?: unknown; session_id?: unknown } }).payload
+    const threadId = typeof payload?.id === 'string' && payload.id.length > 0 ? payload.id : undefined
+    const sessionId = typeof payload?.session_id === 'string' && payload.session_id.length > 0 ? payload.session_id : undefined
+    return {
+      ...(threadId ? { threadId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+    }
+  } catch {
+    return {}
+  }
+}
+
 /** Session id from the first `session_meta` line of a Codex rollout file.
  *  Missing / unreadable files return undefined — callers must not drop those. */
 export function rolloutFileSessionId(filePath: string): string | undefined {
-  try {
-    const slice = readTextHeadSync(filePath, FIRST_LINE_READ_CAP)
-    if (slice.length === 0) return undefined
-    const nl = slice.indexOf(0x0a)
-    // Hit the 1 MiB cap without a newline: incomplete, not a parseable id.
-    if (nl === -1 && slice.length === FIRST_LINE_READ_CAP) return undefined
-    const line = (nl === -1 ? slice : slice.subarray(0, nl)).toString('utf8')
-    if (!line) return undefined
-    const parsed: unknown = JSON.parse(line)
-    if (!parsed || typeof parsed !== 'object') return undefined
-    const payload = (parsed as { payload?: { session_id?: unknown } }).payload
-    const id = payload?.session_id
-    return typeof id === 'string' && id.length > 0 ? id : undefined
-  } catch {
-    return undefined
-  }
+  return rolloutFileIdentity(filePath).sessionId
 }
 
 /** `rollout-*.jsonl`, or the `.jsonl.zst` form Codex compresses cold rollouts into. */
