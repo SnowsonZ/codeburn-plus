@@ -265,7 +265,7 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
       expect((await server.store.readDailyEntries('source'))[0]!.byAccount?.unattributed?.cost).toBe(2)
     } finally { parse.mockRestore(); load.mockRestore(); hydrate.mockRestore() }
   })
-  it('uses a longer bounded request timeout only for historical sync, unless explicitly set', async () => {
+  it('uses a longer bounded request timeout only for historical or forced sync, unless explicitly set', async () => {
     const dir = await makeTempDir()
     const url = 'http://127.0.0.1:12345'
     const options = {
@@ -283,6 +283,8 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
       for (const [mode, expected] of [
         [{ historyFrom: '2025-01-01' }, 45_000],
         [{ historyFrom: '2025-01-01', timeoutMs: 1_234 }, 1_234],
+        [{ force: true }, 45_000],
+        [{ force: true, timeoutMs: 1_234 }, 1_234],
         [{}, 8_000],
         [{ urgent: true }, 8_000],
       ] as const) {

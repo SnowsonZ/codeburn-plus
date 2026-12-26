@@ -216,14 +216,28 @@ function mergeSessionVariants<T extends SessionSummary>(a: T, b: T, strict = fal
     const received = [receivedAt(a), receivedAt(b)].filter((x): x is string => !!x).sort().at(-1)
     return received ? { ...selected, _hubReceivedAt: received } : selected
   }
+  const newerIsB = hasNewerRevision(b, a)
+  const newerIsA = !newerIsB && hasNewerRevision(a, b)
+  // A forced full-history push marks its revision complete: that revision is
+  // the authoritative call set for the session, so it replaces the older
+  // snapshot outright even when the call keys are disjoint (deleted leading
+  // calls or split source segments of one sessionId). Merging/pruning against
+  // the older transcript here would leave stale aggregate-only metadata and
+  // trip the strict aggregate guard below.
+  if ((newerIsA || newerIsB) && ((newerIsB ? b : a) as Partial<SyncedSessionRecord>).complete === true) {
+    let selected = newerIsB ? b : a
+    const named = [a.account, b.account].find(v => v?.id && v.id !== 'unattributed')
+    if ((!selected.account?.id || selected.account.id === 'unattributed') && named) {
+      selected = { ...selected, account: named } as T
+    }
+    return dedupeHermesProfileAliases(attachReceived(selected))
+  }
   // Prefer real per-message calls over a session-level fallback regardless of
   // which snapshot arrived later; the fallback is only valid when it is all
   // the source could provide.
   if (aCalls.length > 0 && !aFallbackOnly && bFallbackOnly) return dedupeHermesProfileAliases(attachReceived(a))
   if (bCalls.length > 0 && !bFallbackOnly && aFallbackOnly) return dedupeHermesProfileAliases(attachReceived(b))
 
-  const newerIsB = hasNewerRevision(b, a)
-  const newerIsA = !newerIsB && hasNewerRevision(a, b)
   if (newerIsA || newerIsB) {
     const newer = newerIsB ? b : a
     const older = newerIsB ? a : b

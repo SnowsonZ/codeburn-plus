@@ -565,7 +565,7 @@ export async function syncOnce(opts: SyncOnceOptions = {}): Promise<SyncOnceResu
   const state = await readSyncState(statePath)
   const device = opts.device ?? (await resolveLocalDeviceRef(config))
   const hubCursors = state.hubCursors ?? (state.lastHubId && state.pushCursor ? { [state.lastHubId]: state.pushCursor } : {})
-  const timeoutMs = opts.timeoutMs ?? (opts.historyFrom ? 45_000 : 8_000)
+  const timeoutMs = opts.timeoutMs ?? (opts.historyFrom || opts.force ? 45_000 : 8_000)
   const nowIso = new Date().toISOString()
 
   let lastError = 'no_reachable_hub'
