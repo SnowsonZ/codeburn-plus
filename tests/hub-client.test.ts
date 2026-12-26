@@ -112,6 +112,68 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
       expect(hydrate).toHaveBeenCalledTimes(2)
     } finally { hydrate.mockRestore(); load.mockRestore(); parse.mockRestore() }
   })
+  it('re-pushes an updated older session and replaces deleted calls plus late tail on the Hub', async () => {
+    const dir = await makeTempDir()
+    const server = new HubServer({ port: 0, host: '127.0.0.1', dataDir: join(dir, 'hub') })
+    servers.push(server)
+    const { url } = await server.start()
+    const registered = await fetch(`${url}/api/v1/devices/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${server.getPairingKey()}` },
+      body: JSON.stringify({ id: 'source', name: 'source', fingerprint: 'fixture' }),
+    }).then(r => r.json() as Promise<{ syncToken: string }>)
+    const now = Date.now()
+    const at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString()
+    const earlyAt = at(10), ghostAt = at(8), tailAt = at(7)
+    const base = makeSession('sess-late', 'source', 'source', earlyAt)
+    const turn = base.turns[0]!
+    const call = (timestamp: string, suffix: string) => ({
+      provider: 'opencode', model: 'deepseek-v4.1-flash', timestamp,
+      deduplicationKey: `opencode:sess-late:${suffix}`,
+      costUSD: 1,
+      usage: { inputTokens: 100, outputTokens: 10, reasoningTokens: 5, cacheReadInputTokens: 1000, cacheCreationInputTokens: 0, cachedInputTokens: 1000, webSearchRequests: 0 },
+      tools: [], mcpTools: [], skills: [], subagentTypes: [], hasAgentSpawn: false, hasPlanMode: false, speed: 'standard' as const,
+    })
+    const makeTurn = (timestamp: string, suffix: string) => ({ ...turn, timestamp, assistantCalls: [call(timestamp, suffix)] })
+    const snapshot = (lastAt: string, keys: Array<[string, string]>) => ({
+      ...base, firstTimestamp: earlyAt, lastTimestamp: lastAt, updatedAt: lastAt,
+      apiCalls: keys.length, totalCostUSD: keys.length,
+      totalInputTokens: keys.length * 100, totalOutputTokens: keys.length * 10,
+      totalReasoningTokens: keys.length * 5, totalCacheReadTokens: keys.length * 1000, totalCacheWriteTokens: 0,
+      turns: keys.map(([timestamp, suffix]) => makeTurn(timestamp, suffix)),
+    })
+    let currentSession: ReturnType<typeof snapshot> = snapshot(ghostAt, [[earlyAt, 'msg-early'], [ghostAt, 'msg-ghost']])
+    const yesterday = dailyCache.toDateString(new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() - 1))
+    const cache = { ...dailyCache.emptyCache(), complete: true, lastComputedDate: yesterday, tzKey: dailyCache.currentTzKey(), days: [] }
+    const load = vi.spyOn(dailyCache, 'loadDailyCache').mockResolvedValue(cache)
+    const parse = vi.spyOn(parser, 'parseAllSessions').mockImplementation(async () => [{ project: 'demo', projectPath: '', sessions: [currentSession] }] as unknown as Awaited<ReturnType<typeof parser.parseAllSessions>>)
+    const accounts = vi.spyOn(accountResolver, 'applyAccounts').mockImplementation(async projects => projects)
+    try {
+      const options = {
+        config: { hubs: [{ id: 'hub', name: 'Hub', url }] },
+        authStore: { version: 1 as const, tokens: { hub: { hubId: 'hub', url, deviceId: 'source', syncToken: registered.syncToken, updatedAt: '' } } },
+        device: { id: 'source', name: 'source' }, statePath: join(dir, 'state.json'),
+        mirrorStore: new MirrorStore(join(dir, 'mirror')),
+        yieldRecords: [], optimizeFindings: [], quotaSnapshots: [], includeQuota: false,
+      }
+      expect((await syncOnce(options)).ok).toBe(true)
+      expect((await server.store.readSessions(['source']))[0]!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey))
+        .toEqual(['opencode:sess-late:msg-early', 'opencode:sess-late:msg-ghost'])
+
+      currentSession = snapshot(tailAt, [[earlyAt, 'msg-early'], [tailAt, 'msg-tail']])
+      const second = await syncOnce(options)
+      expect(second.ok).toBe(true)
+      expect(second.pushedSessions).toBe(1)
+      expect(parse.mock.calls[1]![0]!.start.getTime()).toBeLessThanOrEqual(now - 23 * 60 * 60 * 1000)
+      const synced = (await server.store.readSessions(['source']))[0]!
+      expect(synced.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey))
+        .toEqual(['opencode:sess-late:msg-early', 'opencode:sess-late:msg-tail'])
+      expect([synced.apiCalls, synced.totalInputTokens, synced.totalOutputTokens, synced.totalReasoningTokens, synced.totalCacheReadTokens])
+        .toEqual([2, 200, 20, 10, 2000])
+      expect(synced.updatedAt > currentSession.updatedAt).toBe(true)
+    } finally {
+      load.mockRestore(); parse.mockRestore(); accounts.mockRestore()
+    }
+  })
   it('does not persist explicit date-only account projections in outgoing session or daily data', async () => {
     const dir = await makeTempDir()
     const server = new HubServer({ port: 0, host: '127.0.0.1', dataDir: join(dir, 'hub') })

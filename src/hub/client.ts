@@ -93,6 +93,10 @@ export type SyncOnceResult = {
 
 // Leave headroom below the Hub's 16 MiB request limit.
 const MAX_PUSH_BYTES = 15 * 1024 * 1024
+// Re-send sessions active within the same lookback as the incremental parse
+// range. A 60s grace window missed calls that landed just after a push (or
+// after a slow scan) and the session was never resent once the cursor moved on.
+const INCREMENTAL_SESSION_LOOKBACK_MS = 24 * 60 * 60 * 1000
 
 export function encodePushBatches(body: SyncPushRequest): string[] {
   const full = JSON.stringify(body)
@@ -268,7 +272,7 @@ async function collectLocalPushData(
   const start = opts.historyFrom
     ? new Date(`${opts.historyFrom}T00:00:00`)
     : sinceCursor
-    ? new Date(Math.max(0, Date.parse(sinceCursor) - 24 * 60 * 60 * 1000))
+    ? new Date(Math.max(0, Date.parse(sinceCursor) - INCREMENTAL_SESSION_LOOKBACK_MS))
     : new Date(now.getFullYear(), now.getMonth(), now.getDate() - 90)
   const range: DateRange = { start, end: now }
 
@@ -293,9 +297,12 @@ async function collectLocalPushData(
       .filter(s => {
         if (Number.isNaN(sinceMs)) return true
         const lastMs = Date.parse(s.lastTimestamp || s.firstTimestamp)
-        return Number.isNaN(lastMs) || lastMs >= sinceMs - 60_000
+        return Number.isNaN(lastMs) || lastMs >= sinceMs - INCREMENTAL_SESSION_LOOKBACK_MS
       })
-      .map(s => sanitizeOutboundSession({ ...s, project: sessionMetaById.get(s.sessionId)?.project ?? "unknown", device, updatedAt: s.lastTimestamp || nowIso }))
+      // A session summary changes whenever its source content changes; stamp
+      // the revision at push time so deletions/rollbacks that do not advance
+      // lastTimestamp still beat the older Hub revision on merge.
+      .map(s => sanitizeOutboundSession({ ...s, project: sessionMetaById.get(s.sessionId)?.project ?? "unknown", device, updatedAt: nowIso }))
   } else {
     sessions = sessions.map(s => {
       sessionMetaById.set(s.sessionId, {

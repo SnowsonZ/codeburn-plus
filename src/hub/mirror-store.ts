@@ -107,10 +107,55 @@ function hasNewerRevision(a: SessionSummary, b: SessionSummary): boolean {
   return ar && br ? Date.parse(ar) > Date.parse(br) : sessionRecency(a) > sessionRecency(b)
 }
 
+function isSessionLevelFallbackCall(call: ClassifiedTurn['assistantCalls'][number], session: SessionSummary): boolean {
+  const key = call.deduplicationKey
+  if (!key) return false
+  const provider = call.provider || 'opencode'
+  return key === `${provider}:${session.sessionId}:session-level` || key === `${provider}:${session.sessionId}:rollup`
+}
+
+/**
+ * A session-level rollup is only a fallback for a snapshot with no usable
+ * per-message calls. If a revision (or legacy mirror record) carries both,
+ * keep the message-level calls and recompute totals from them so the fallback
+ * cannot add a second copy of the session's spend to the Hub aggregate.
+ */
+function stripRedundantSessionFallbacks<T extends SessionSummary>(session: T): T {
+  const turns = session.turns
+  if (!turns?.length) return session
+  let hasReal = false
+  let hasFallback = false
+  for (const turn of turns) {
+    for (const call of turn.assistantCalls ?? []) {
+      if (isSessionLevelFallbackCall(call, session)) hasFallback = true
+      else hasReal = true
+    }
+  }
+  if (!hasReal || !hasFallback) return session
+  const keptTurns = turns
+    .map(turn => ({ ...turn, assistantCalls: (turn.assistantCalls ?? []).filter(call => !isSessionLevelFallbackCall(call, session)) }))
+    .filter(turn => turn.assistantCalls.length > 0)
+  const rebuilt = clipSessionToRange({ ...session, turns: keptTurns } as unknown as SyncedSessionRecord, -Infinity, Infinity, true)
+  return (rebuilt ?? { ...session, turns: keptTurns }) as unknown as T
+}
+
+function sessionCallKeys(session: SessionSummary): string[] {
+  const seen = new Map<string, number>()
+  return (session.turns ?? []).flatMap(t => (t.assistantCalls ?? []).map(c => {
+    const ts = c.timestamp || t.timestamp
+    const base = c.deduplicationKey ? `key:${c.deduplicationKey}\0${ts}` : Number.isFinite(Date.parse(ts))
+      ? `fallback:${JSON.stringify([c.provider, c.model, ts])}` : `undated:${JSON.stringify(c)}`
+    const occurrence = seen.get(base) ?? 0
+    seen.set(base, occurrence + 1)
+    return `${base}\0${occurrence}`
+  }))
+}
+
 // Older mirrors can contain the same Hermes observation under two profile
 // names. Match only within one session, with identical accounting evidence;
 // occurrence pairing preserves repeated calls under the same profile.
-function dedupeHermesProfileAliases<T extends SessionSummary>(session: T): T {
+function dedupeHermesProfileAliases<T extends SessionSummary>(sessionInput: T): T {
+  const session = stripRedundantSessionFallbacks(sessionInput)
   if (!session.turns?.length || inferSessionProvider(session) !== 'hermes') return session
   const groups = new Map<string, Array<{ profiles: Set<string>; turn: number; call: number }>>()
   const removed = new Set<string>()
@@ -154,19 +199,74 @@ function dedupeHermesProfileAliases<T extends SessionSummary>(session: T): T {
 }
 
 /** Reconcile snapshots of the same device/provider/session without losing a
- * clipped prefix or a later continuation. Call keys survive hub sanitization. */
+ * clipped prefix or a later continuation. Call keys survive hub sanitization.
+ * A strictly newer snapshot supersedes calls inside its covered time range:
+ * calls missing there were removed/rolled back at the source and must not
+ * remain in the Hub transcript forever. */
 function mergeSessionVariants<T extends SessionSummary>(a: T, b: T, strict = false): T {
-  const calls = (s: T) => {
-    const seen = new Map<string, number>()
-    return (s.turns ?? []).flatMap(t => (t.assistantCalls ?? []).map(c => {
-      const ts = c.timestamp || t.timestamp
-      const base = c.deduplicationKey ? `key:${c.deduplicationKey}\0${ts}` : Number.isFinite(Date.parse(ts))
-        ? `fallback:${JSON.stringify([c.provider, c.model, ts])}` : `undated:${JSON.stringify(c)}`
-      const occurrence = seen.get(base) ?? 0
-      seen.set(base, occurrence + 1)
-      return `${base}\0${occurrence}`
-    }))
+  a = stripRedundantSessionFallbacks(a)
+  b = stripRedundantSessionFallbacks(b)
+  const calls = (s: T) => sessionCallKeys(s)
+  const aCalls = (a.turns ?? []).flatMap(t => t.assistantCalls ?? [])
+  const bCalls = (b.turns ?? []).flatMap(t => t.assistantCalls ?? [])
+  const aFallbackOnly = aCalls.length > 0 && aCalls.every(c => isSessionLevelFallbackCall(c, a))
+  const bFallbackOnly = bCalls.length > 0 && bCalls.every(c => isSessionLevelFallbackCall(c, b))
+  const receivedAt = (x: T) => (x as T & { _hubReceivedAt?: string })._hubReceivedAt
+  const attachReceived = (selected: T): T => {
+    const received = [receivedAt(a), receivedAt(b)].filter((x): x is string => !!x).sort().at(-1)
+    return received ? { ...selected, _hubReceivedAt: received } : selected
   }
+  // Prefer real per-message calls over a session-level fallback regardless of
+  // which snapshot arrived later; the fallback is only valid when it is all
+  // the source could provide.
+  if (aCalls.length > 0 && !aFallbackOnly && bFallbackOnly) return dedupeHermesProfileAliases(attachReceived(a))
+  if (bCalls.length > 0 && !bFallbackOnly && aFallbackOnly) return dedupeHermesProfileAliases(attachReceived(b))
+
+  const newerIsB = hasNewerRevision(b, a)
+  const newerIsA = !newerIsB && hasNewerRevision(a, b)
+  if (newerIsA || newerIsB) {
+    const newer = newerIsB ? b : a
+    const older = newerIsB ? a : b
+    const newerKeys = calls(newer)
+    const newerKeySet = new Set(newerKeys)
+    const firstMs = Date.parse(newer.firstTimestamp)
+    const lastMs = Date.parse(newer.lastTimestamp)
+    const olderFirstMs = Date.parse(older.firstTimestamp)
+    // Starting at the session's first call makes this a complete-from-start
+    // revision, so calls missing from it are deletions even when they sat
+    // after the new last call (rolled-back tail).
+    const replacesFromStart = Number.isFinite(firstMs) && Number.isFinite(olderFirstMs) && firstMs <= olderFirstMs
+    if (newerKeys.length > 0 && ((replacesFromStart) || (Number.isFinite(firstMs) && Number.isFinite(lastMs) && firstMs <= lastMs))) {
+      const olderKeys = calls(older)
+      let flatIndex = 0
+      let removed = false
+      const keptTurns = (older.turns ?? []).map(turn => {
+        const kept = (turn.assistantCalls ?? []).filter(call => {
+          const key = olderKeys[flatIndex++]!
+          if (newerKeySet.has(key)) return true
+          if (replacesFromStart) {
+            removed = true
+            return false
+          }
+          const ts = call.timestamp || turn.timestamp
+          const ms = Date.parse(ts)
+          if (Number.isFinite(ms) && ms >= firstMs && ms <= lastMs) {
+            removed = true
+            return false
+          }
+          return true
+        })
+        return kept.length === (turn.assistantCalls?.length ?? 0) ? turn : { ...turn, assistantCalls: kept }
+      }).filter(turn => (turn.assistantCalls?.length ?? 0) > 0)
+      if (removed) {
+        const rebuilt = clipSessionToRange({ ...older, turns: keptTurns } as unknown as SyncedSessionRecord, -Infinity, Infinity, true)
+        const cleaned = (rebuilt ?? { ...older, turns: keptTurns }) as T
+        if (newerIsB) a = cleaned
+        else b = cleaned
+      }
+    }
+  }
+
   const ak = calls(a), bk = calls(b), as = new Set(ak), bs = new Set(bk)
   const aContains = bk.every(k => as.has(k)), bContains = ak.every(k => bs.has(k))
   let selected: T
