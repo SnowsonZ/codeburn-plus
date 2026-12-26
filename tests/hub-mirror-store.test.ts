@@ -346,6 +346,134 @@ describe('MirrorStore & cross-device deduplication', () => {
     expect(result!.turns[1]!.assistantCalls[0]!.costUSD).toBe(7)
   })
 
+  it('replaces calls deleted from a newer complete revision and appends its late tail', async () => {
+    const seed = makeSyncedSession({ sessionId: 'opencode-sess' })
+    const turn = seed.turns[0]!, baseCall = turn.assistantCalls[0]!
+    const earlyAt = '2026-12-23T00:50:21.286Z', ghostAt = '2026-12-23T03:58:20.677Z', tailAt = '2026-12-23T13:28:46.145Z'
+    const call = (timestamp: string, suffix: string, costUSD: number) => ({
+      ...baseCall, provider: 'opencode', model: 'deepseek-v4.1-flash', timestamp, costUSD,
+      deduplicationKey: `opencode:opencode-sess:${suffix}`,
+      usage: { inputTokens: 100, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 1000, cachedInputTokens: 1000, reasoningTokens: 5, webSearchRequests: 0 },
+    })
+    const early = call(earlyAt, 'msg-early', 1), ghost = call(ghostAt, 'msg-ghost', 2), tail = call(tailAt, 'msg-tail', 3)
+    const makeTurn = (timestamp: string, c: ReturnType<typeof call>) => ({ ...turn, timestamp, assistantCalls: [c] })
+    const old = makeSyncedSession({
+      sessionId: 'opencode-sess', firstTimestamp: earlyAt, lastTimestamp: '2026-12-23T13:28:04.250Z',
+      updatedAt: '2026-12-23T13:28:04.250Z', apiCalls: 2, totalCostUSD: 3,
+      turns: [makeTurn(earlyAt, early), makeTurn(ghostAt, ghost)],
+    })
+    const current = makeSyncedSession({
+      sessionId: 'opencode-sess', firstTimestamp: earlyAt, lastTimestamp: tailAt,
+      updatedAt: '2026-12-26T00:00:00.000Z', apiCalls: 2, totalCostUSD: 4,
+      totalInputTokens: 200, totalOutputTokens: 20, totalReasoningTokens: 10,
+      totalCacheReadTokens: 2000, totalCacheWriteTokens: 0,
+      turns: [makeTurn(earlyAt, early), makeTurn(tailAt, tail)],
+    })
+    await store.upsertSessions('dev-a', [old], '2026-12-23T13:29:22.005Z')
+    await store.upsertSessions('dev-a', [current], '2026-12-26T03:23:09.400Z')
+    const [result] = await store.readSessions(['dev-a'])
+    expect(result!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey)).toEqual([
+      'opencode:opencode-sess:msg-early', 'opencode:opencode-sess:msg-tail',
+    ])
+    expect(result!.apiCalls).toBe(2)
+    expect(result!.totalInputTokens).toBe(200)
+    expect(result!.totalOutputTokens).toBe(20)
+    expect(result!.totalReasoningTokens).toBe(10)
+    expect(result!.totalCacheReadTokens).toBe(2000)
+    expect(result!.totalCostUSD).toBeCloseTo(4)
+    const delta = Object.values(await store.readSessionsByMonth('dev-a', '2026-12-26T00:00:00.000Z')).flat()
+    expect(delta).toHaveLength(1)
+    expect(delta[0]!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey)).toEqual([
+      'opencode:opencode-sess:msg-early', 'opencode:opencode-sess:msg-tail',
+    ])
+  })
+
+  it('removes a rolled-back tail when the newer revision still starts at the session start', async () => {
+    const seed = makeSyncedSession({ sessionId: 'rollback-sess' })
+    const turn = seed.turns[0]!, baseCall = turn.assistantCalls[0]!
+    const earlyAt = '2026-12-23T00:50:21.286Z', tailAt = '2026-12-23T13:28:46.145Z'
+    const call = (timestamp: string, key: string) => ({ ...baseCall, timestamp, deduplicationKey: key, costUSD: 1 })
+    const early = call(earlyAt, 'rollback:early'), tail = call(tailAt, 'rollback:tail')
+    const old = makeSyncedSession({
+      sessionId: 'rollback-sess', firstTimestamp: earlyAt, lastTimestamp: tailAt,
+      updatedAt: '2026-12-23T13:28:04.250Z', apiCalls: 2, totalCostUSD: 2,
+      turns: [{ ...turn, timestamp: earlyAt, assistantCalls: [early] }, { ...turn, timestamp: tailAt, assistantCalls: [tail] }],
+    })
+    const rolledBack = makeSyncedSession({
+      sessionId: 'rollback-sess', firstTimestamp: earlyAt, lastTimestamp: earlyAt,
+      updatedAt: '2026-12-23T14:00:00.000Z', apiCalls: 1, totalCostUSD: 1,
+      turns: [{ ...turn, timestamp: earlyAt, assistantCalls: [early] }],
+    })
+    await store.upsertSessions('dev-a', [old], '2026-12-23T13:29:00.000Z')
+    await store.upsertSessions('dev-a', [rolledBack], '2026-12-23T14:01:00.000Z')
+    const [result] = await store.readSessions(['dev-a'])
+    expect(result!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey)).toEqual(['rollback:early'])
+    expect(result!.apiCalls).toBe(1)
+    expect(result!.totalCostUSD).toBeCloseTo(1)
+    expect(result!.lastTimestamp).toBe(earlyAt)
+  })
+
+  it('keeps per-message calls over session-level fallbacks and never adds a later fallback', async () => {
+    const seed = makeSyncedSession({ sessionId: 'opencode-rollup' })
+    const turn = seed.turns[0]!, baseCall = turn.assistantCalls[0]!
+    const firstAt = '2026-12-23T12:55:15.678Z', secondAt = '2026-12-23T12:56:15.678Z'
+    const call = (timestamp: string, key: string, input: number, output: number, costUSD: number) => ({
+      ...baseCall, provider: 'opencode', model: 'deepseek-v4.1-flash', timestamp, costUSD,
+      deduplicationKey: key,
+      usage: { inputTokens: input, outputTokens: output, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, cachedInputTokens: 0, reasoningTokens: 0, webSearchRequests: 0 },
+    })
+    const fallback = call(firstAt, 'opencode:opencode-rollup:session-level', 448, 11, 0.01)
+    const real = call(firstAt, 'opencode:opencode-rollup:msg-1', 400, 10, 0.02)
+    const second = call(secondAt, 'opencode:opencode-rollup:msg-2', 100, 20, 0.03)
+    const fallbackOnly = makeSyncedSession({
+      sessionId: 'opencode-rollup', firstTimestamp: firstAt, lastTimestamp: firstAt,
+      updatedAt: '2026-12-23T12:55:30.000Z', apiCalls: 1, totalCostUSD: 0.01,
+      totalInputTokens: 448, totalOutputTokens: 11, totalReasoningTokens: 0, totalCacheReadTokens: 0, totalCacheWriteTokens: 0,
+      turns: [{ ...turn, timestamp: firstAt, assistantCalls: [fallback] }],
+    })
+    const withReal = makeSyncedSession({
+      sessionId: 'opencode-rollup', firstTimestamp: firstAt, lastTimestamp: secondAt,
+      updatedAt: '2026-12-23T13:20:00.000Z', apiCalls: 2, totalCostUSD: 0.05,
+      totalInputTokens: 500, totalOutputTokens: 30, totalReasoningTokens: 0, totalCacheReadTokens: 0, totalCacheWriteTokens: 0,
+      turns: [{ ...turn, timestamp: firstAt, assistantCalls: [real] }, { ...turn, timestamp: secondAt, assistantCalls: [second] }],
+    })
+    await store.upsertSessions('dev-a', [fallbackOnly], '2026-12-23T12:56:00.000Z')
+    await store.upsertSessions('dev-a', [withReal], '2026-12-23T13:21:00.000Z')
+    let [result] = await store.readSessions(['dev-a'])
+    expect(result!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey)).toEqual([
+      'opencode:opencode-rollup:msg-1', 'opencode:opencode-rollup:msg-2',
+    ])
+    expect([result!.apiCalls, result!.totalInputTokens, result!.totalOutputTokens, result!.totalCostUSD]).toEqual([2, 500, 30, 0.05])
+
+    const laterFallback = makeSyncedSession({
+      sessionId: 'opencode-rollup', firstTimestamp: firstAt, lastTimestamp: '2026-12-23T14:00:00.000Z',
+      updatedAt: '2026-12-23T14:00:00.000Z', apiCalls: 1, totalCostUSD: 0.01,
+      totalInputTokens: 448, totalOutputTokens: 11, totalReasoningTokens: 0, totalCacheReadTokens: 0, totalCacheWriteTokens: 0,
+      turns: [{ ...turn, timestamp: firstAt, assistantCalls: [{ ...fallback, timestamp: '2026-12-23T14:00:00.000Z' }] }],
+    })
+    await store.upsertSessions('dev-a', [laterFallback], '2026-12-23T14:00:01.000Z')
+    ;[result] = await store.readSessions(['dev-a'])
+    expect(result!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey)).toEqual([
+      'opencode:opencode-rollup:msg-1', 'opencode:opencode-rollup:msg-2',
+    ])
+    expect([result!.apiCalls, result!.totalCostUSD]).toEqual([2, 0.05])
+
+    // Legacy mirror records that already stored both forms are normalized on read.
+    const path = join(store.rootDir, 'dev-a', 'sessions', '2026-12.json')
+    await writeFile(path, JSON.stringify([{
+      ...withReal, turns: [
+        ...withReal.turns,
+        { ...turn, timestamp: firstAt, assistantCalls: [fallback] },
+      ],
+    }]))
+    clearMirrorSessionMemo()
+    ;[result] = await store.readSessions(['dev-a'])
+    expect(result!.turns.flatMap(t => t.assistantCalls).map(c => c.deduplicationKey)).toEqual([
+      'opencode:opencode-rollup:msg-1', 'opencode:opencode-rollup:msg-2',
+    ])
+    expect([result!.apiCalls, result!.totalInputTokens, result!.totalOutputTokens, result!.totalCostUSD]).toEqual([2, 500, 30, 0.05])
+  })
+
   it('applies a same-timestamp priced suffix correction without losing the earlier prefix', async () => {
     const seed = makeSyncedSession(), turn = seed.turns[0]!, call = seed.turns[0]!.assistantCalls[0]!
     const early = '2026-06-21T00:00:00Z', tail = '2026-09-28T00:00:00Z'
