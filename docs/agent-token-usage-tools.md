@@ -56,3 +56,7 @@ for agent in codex zcode antigravity; do
         }'
 done
 ```
+
+## Gemini App（独立额度来源）
+
+[Gemini App token 消耗数据调研（2026-12-10）](gemini-app-token-usage-research.md)：当时验证账户额度百分比和重置时间可读，App 每轮真实 token 无公开入口。不得将额度百分比或可见文本估算计入上述实测 token 总量；此为历史调研，非已实现的 provider。
