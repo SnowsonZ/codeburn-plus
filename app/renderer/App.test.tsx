@@ -687,6 +687,36 @@ describe('App shortcuts', () => {
     await waitFor(() => expect(mocks.getOverview.mock.calls.length).toBeGreaterThan(overviewCalls))
   })
 
+  it('reuses a fresh overview when returning from another section, while ⌘R still forces a refresh', async () => {
+    const bridge = mocks as unknown as { onDataChanged?: (cb: () => void) => () => void }
+    bridge.onDataChanged = () => () => {}
+    try {
+      render(<App />)
+      await screen.findAllByText('$12.34')
+      const liveOverviewCalls = () => mocks.getOverview.mock.calls.filter(args =>
+        args[1] === 'all' && !args[4]).length
+      const initial = liveOverviewCalls()
+      expect(initial).toBeGreaterThan(0)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Sessions' }))
+      expect(await screen.findByText('No sessions in this range yet.')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+      await act(async () => {})
+      expect(liveOverviewCalls()).toBe(initial)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Spend' }))
+      expect(await screen.findByText('Cost flow · model → project')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+      await act(async () => {})
+      expect(liveOverviewCalls()).toBe(initial)
+
+      fireEvent.keyDown(document, { key: 'r', metaKey: true })
+      await waitFor(() => expect(liveOverviewCalls()).toBeGreaterThan(initial))
+    } finally {
+      delete bridge.onDataChanged
+    }
+  })
+
   it('lets ⌘R on Plans force a keychain-allowed quota refresh', async () => {
     render(<App />)
     expect(await screen.findByText('Most expensive sessions')).toBeInTheDocument()
