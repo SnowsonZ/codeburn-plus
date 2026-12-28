@@ -38,7 +38,12 @@ export type Polled<T> = {
 // (stale-while-revalidate). Any reload on the SAME key — interval poll,
 // visibility catch-up, refresh() — always fetches, so the poll cadence and the
 // manual refresh are unaffected.
-const POLLED_FRESH_MS = 30_000
+export const POLLED_FRESH_MS = 30_000
+// Local transcripts can stream continuously while an agent is working. A
+// source-change refresh waits for writes to go quiet and cannot run more often
+// than this, so a busy corpus cannot drive a full CLI re-parse every few seconds.
+export const LOCAL_CHANGE_QUIET_MS = 3_000
+export const LOCAL_CHANGE_MIN_INTERVAL_MS = 30_000
 const MAX_MEMO_ENTRIES = 96
 const MAX_MEMO_CHARS = 12_000_000
 const SNAPSHOT_PREFIX = 'codeburn.reportSnapshot.v1.'
@@ -412,6 +417,11 @@ export function polledMemoTimestamp(key: string): number | null {
  *
  * `memoKey` opts into the instant-switch memo above.
  *
+ * `reuseFreshOnReenter` (default false) lets an `enabled:false → true` transition
+ * keep a complete, non-durable same-key result younger than POLLED_FRESH_MS on
+ * screen without a revalidating fetch. Manual refresh, timer ticks, visibility
+ * catch-up and key changes still fetch.
+ *
  * `cadence` picks the refresh speed. 'live' (the default, and what every caller
  * that passes nothing gets) is the user's chosen cadence from Settings.
  * `{ slowMs }` is a SLOW request: mount, deps change and refresh() still fetch
@@ -429,6 +439,7 @@ export function usePolled<T>(
     persist?: boolean
     cadence?: 'live' | { slowMs: number }
     subscribeChanges?: boolean
+    reuseFreshOnReenter?: boolean
     retryIncomplete?: boolean
     retryIncompleteMax?: number
     retryIncompleteDelayMs?: number
@@ -474,9 +485,15 @@ export function usePolled<T>(
   const flightReleases = useRef(new Set<() => void>())
   const activeRequest = useRef<Promise<T> | null>(null)
   const consumer = useRef(Symbol())
+  // Subscription refreshes are paced from the real request start (not only
+  // from earlier event-driven loads), so manual/timer polls reset the throttle.
+  const lastLoadStartedAt = useRef(0)
+  const wasDisabled = useRef(false)
 
   const load = useCallback(() => {
-    if (!enabled) return
+    if (!enabled) { wasDisabled.current = true; return }
+    const reentered = wasDisabled.current
+    wasDisabled.current = false
     const epoch = ++epochRef.current
     const loadMemoEpoch = memoEpoch
     // A switch (new memoKey) may serve a still-fresh cached payload without
@@ -518,7 +535,10 @@ export function usePolled<T>(
         // A durable entry came from an earlier renderer lifetime. Paint it, but
         // always revalidate once even when it is only seconds old; disk data is
         // a snapshot, not proof that provider files have not changed meanwhile.
-        if (!codeburn?.onDataChanged && keyChanged && !cached.durable && Date.now() - cached.at < POLLED_FRESH_MS) {
+        const fresh = !cached.durable && isCompleteReport(cached.value) && Date.now() - cached.at < POLLED_FRESH_MS
+        const skipFreshKeySwitch = !codeburn?.onDataChanged && keyChanged && fresh
+        const skipFreshReenter = opts.reuseFreshOnReenter === true && reentered && !keyChanged && fresh
+        if (skipFreshKeySwitch || skipFreshReenter) {
           setError(null)
           setErrorKey(null)
           setLoading(false)
@@ -534,6 +554,7 @@ export function usePolled<T>(
         setDegraded(null)
       }
     }
+    lastLoadStartedAt.current = Date.now()
     setLoading(true)
     setSwitching(servedCached)
     // Clear any prior error at the start of each attempt so a fresh poll never
@@ -624,7 +645,7 @@ export function usePolled<T>(
     // `memoKey` are prepended so flipping the gate / key re-creates load and
     // fires immediately.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, memoKey, opts.coalescePending, opts.retryIncomplete, ...deps])
+  }, [enabled, memoKey, opts.coalescePending, opts.reuseFreshOnReenter, opts.retryIncomplete, ...deps])
 
   // FETCHING. Mount, and every change of the fetcher itself (deps, `enabled`,
   // `memoKey`). Deliberately NOT keyed on the cadence: changing how OFTEN to
@@ -706,7 +727,10 @@ export function usePolled<T>(
   }, [degraded, enabled, incompleteRevision, intervalMs, load, loading, opts.retryIncomplete, opts.retryIncompleteMax, opts.retryIncompleteDelayMs])
 
   // Merge bursts and defer an event that arrives during a request until that
-  // request has finished. Hidden windows catch up on return; Manual stays manual.
+  // request has finished. Local transcript changes wait for a quiet window and
+  // a minimum interval between auto-refreshes; a mirror publication is already
+  // batched and can still advance a pending local refresh. Hidden windows catch
+  // up on return; Manual stays manual.
   useEffect(() => {
     if (!enabled || !opts.subscribeChanges || intervalMs == null || !codeburn?.onDataChanged) return
     let dirty: 'local' | 'mirror' | null = null
@@ -714,6 +738,7 @@ export function usePolled<T>(
     let timer: ReturnType<typeof setTimeout> | null = null
     let dueAt = 0
     let lastEventLoad = 0
+    let lastLocalEventAt = 0
     const drain = () => {
       timer = null
       if (stopped || !dirty || document.visibilityState === 'hidden') return
@@ -722,22 +747,32 @@ export function usePolled<T>(
         void pending.then(schedule, schedule)
         return
       }
+      if (dirty !== 'mirror') {
+        const now = Date.now()
+        const due = Math.max(lastLocalEventAt + LOCAL_CHANGE_QUIET_MS, lastLoadStartedAt.current + LOCAL_CHANGE_MIN_INTERVAL_MS)
+        if (now < due) {
+          dueAt = due
+          timer = setTimeout(drain, due - now)
+          return
+        }
+      }
       dirty = null
       lastEventLoad = Date.now()
       load()
     }
     const schedule = () => {
       if (stopped || !dirty) return
-      // Local transcripts can stream continuously. A mirror publication
-      // already represents a batch and can advance a pending local refresh.
       const now = Date.now()
-      const next = Math.max(now + 200, lastEventLoad + (dirty === 'mirror' ? 1000 : 5000))
-      if (timer != null && dueAt <= next) return
+      const next = dirty === 'mirror'
+        ? Math.max(now + 200, lastEventLoad + 1000)
+        : Math.max(now + 200, lastLocalEventAt + LOCAL_CHANGE_QUIET_MS, lastLoadStartedAt.current + LOCAL_CHANGE_MIN_INTERVAL_MS)
+      if (timer != null && dueAt === next) return
       if (timer != null) clearTimeout(timer)
       dueAt = next
       timer = setTimeout(drain, next - now)
     }
     const unsubscribe = codeburn.onDataChanged(event => {
+      if (event.source === 'local') lastLocalEventAt = Date.now()
       if (dirty !== 'mirror') dirty = event.source
       schedule()
     })
@@ -752,6 +787,7 @@ export function usePolled<T>(
   }, [enabled, intervalMs, load, opts.subscribeChanges])
 
   const refresh = useCallback(() => {
+    wasDisabled.current = false
     incompleteRetries.current = 0
     load()
   }, [load])

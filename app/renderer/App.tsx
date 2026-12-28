@@ -11,7 +11,7 @@ import { SplashThenNudge } from './components/StarNudge'
 import { UpdateBanner } from './components/UpdateBanner'
 import { rangeLabel, TopBar } from './components/TopBar'
 import { Window } from './components/Window'
-import { clearPolledMemo, hasPolledMemo, isCompleteReport, pausePolledPersistence, polledMemoEpoch, polledMemoTimestamp, primePolledMemo, primeStalePolledMemo, sharedPolledRequest, sharedPolledVersion, usePolled, usePolledInFlight } from './hooks/usePolled'
+import { clearPolledMemo, hasPolledMemo, isCompleteReport, pausePolledPersistence, polledMemoEpoch, polledMemoTimestamp, POLLED_FRESH_MS, primePolledMemo, primeStalePolledMemo, sharedPolledRequest, sharedPolledVersion, usePolled, usePolledInFlight } from './hooks/usePolled'
 import { readDailyBudget } from './lib/budget'
 import { hasPending } from './lib/speedUsage'
 import { formatCompact, formatUsd, setActiveCurrency, shortenProjectPath } from './lib/format'
@@ -624,7 +624,7 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
       ? codeburn.getOverview(period, provider, customRange)
       : codeburn.getOverview(period, provider),
     [period, provider, customRange?.from, customRange?.to, claudeConfigSource, scope, deviceAccountKey],
-    { memoKey: activeOverviewKey, coalescePending: true, enabled: !codeburn.onDataChanged || (!ready && !coldTodaySessions) || (!deferSpendOverview && ['overview', 'spend', 'optimize', 'pullRequests'].includes(section)), subscribeChanges: section === 'overview' || section === 'spend', retryIncomplete: section === 'overview' || section === 'spend' },
+    { memoKey: activeOverviewKey, coalescePending: true, enabled: !codeburn.onDataChanged || (!ready && !coldTodaySessions) || (!deferSpendOverview && ['overview', 'spend', 'optimize', 'pullRequests'].includes(section)), subscribeChanges: section === 'overview' || section === 'spend', reuseFreshOnReenter: true, retryIncomplete: section === 'overview' || section === 'spend' },
   )
   // Let Sessions settle first, then populate its shared catalog in the background.
   // Missing catalogs and failures get two bounded retries; a user refresh can
@@ -662,8 +662,10 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
   useEffect(() => {
     const returning = ['spend', 'optimize', 'pullRequests'].includes(previousSection.current) && section === 'overview'
     previousSection.current = section
-    if (returning && codeburn.onDataChanged) refreshOverview()
-  }, [section, refreshOverview])
+    if (!returning || !codeburn.onDataChanged) return
+    const last = polledMemoTimestamp(activeOverviewKey)
+    if (overview.error || last == null || Date.now() - last >= POLLED_FRESH_MS) refreshOverview()
+  }, [section, activeOverviewKey, overview.error, refreshOverview])
   // A completed unfiltered overview may already contain exact totals for other
   // standard periods. Keep that one generation in memory for a cold switch;
   // it cannot answer custom ranges or any filtered scope.

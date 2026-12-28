@@ -123,10 +123,10 @@ it('lets a mirror publication advance a throttled local refresh without duplicat
   renderHook(() => usePolled(fetcher, [], { memoKey: 'live', intervalMs: 30_000, subscribeChanges: true }))
   await act(async () => {})
   act(() => notify({ source: 'local' }))
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+  expect(fetcher).toHaveBeenCalledTimes(1)
+  act(() => notify({ source: 'mirror' }))
   await act(async () => { await vi.advanceTimersByTimeAsync(200) })
-  expect(fetcher).toHaveBeenCalledTimes(2)
-  act(() => notify({ source: 'local' }))
-  await act(async () => { await vi.advanceTimersByTimeAsync(300) })
   expect(fetcher).toHaveBeenCalledTimes(2)
   act(() => {
     notify({ source: 'mirror' })
@@ -136,5 +136,64 @@ it('lets a mirror publication advance a throttled local refresh without duplicat
   await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
   expect(fetcher).toHaveBeenCalledTimes(3)
   await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+  expect(fetcher).toHaveBeenCalledTimes(3)
+})
+
+it('waits for quiet and enforces a 30s minimum interval on local-change refreshes', async () => {
+  vi.useFakeTimers()
+  let notify!: (event: { source: 'local' | 'mirror' }) => void
+  bridge.onDataChanged.mockImplementation(cb => { notify = cb; return () => {} })
+  const fetcher = vi.fn().mockResolvedValue({ calls: 1 })
+  renderHook(() => usePolled(fetcher, [], { memoKey: 'local-throttle', intervalMs: 600_000, subscribeChanges: true }))
+  await act(async () => {})
+  expect(fetcher).toHaveBeenCalledTimes(1)
+
+  act(() => notify({ source: 'local' }))
+  await act(async () => { await vi.advanceTimersByTimeAsync(29_000) })
+  expect(fetcher).toHaveBeenCalledTimes(1)
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+  expect(fetcher).toHaveBeenCalledTimes(2)
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+  act(() => notify({ source: 'local' }))
+  await act(async () => { await vi.advanceTimersByTimeAsync(28_000) })
+  expect(fetcher).toHaveBeenCalledTimes(2)
+  act(() => notify({ source: 'local' }))
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_000) })
+  expect(fetcher).toHaveBeenCalledTimes(2)
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+  expect(fetcher).toHaveBeenCalledTimes(3)
+})
+
+it('reuses a fresh complete same-key result on re-enable when opted in, but still refreshes manually or after expiry', async () => {
+  vi.useFakeTimers()
+  bridge.onDataChanged.mockReturnValue(() => {})
+  const fetcher = vi.fn().mockResolvedValue({ calls: 1 })
+  const { result, rerender } = renderHook(
+    ({ enabled }: { enabled: boolean }) => usePolled(fetcher, [], { enabled, memoKey: 'overview|reenter', intervalMs: null, reuseFreshOnReenter: true }),
+    { initialProps: { enabled: true } },
+  )
+  await act(async () => {})
+  expect(fetcher).toHaveBeenCalledTimes(1)
+  expect(result.current.data).toEqual({ calls: 1 })
+
+  rerender({ enabled: false })
+  await act(async () => {})
+  rerender({ enabled: true })
+  await act(async () => {})
+  expect(fetcher).toHaveBeenCalledTimes(1)
+  expect(result.current.data).toEqual({ calls: 1 })
+  expect(result.current.loading).toBe(false)
+  expect(result.current.switching).toBe(false)
+
+  act(() => result.current.refresh())
+  await act(async () => {})
+  expect(fetcher).toHaveBeenCalledTimes(2)
+
+  rerender({ enabled: false })
+  await act(async () => {})
+  await act(async () => { await vi.advanceTimersByTimeAsync(31_000) })
+  rerender({ enabled: true })
+  await act(async () => {})
   expect(fetcher).toHaveBeenCalledTimes(3)
 })
