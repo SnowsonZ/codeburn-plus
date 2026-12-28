@@ -624,7 +624,7 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
       ? codeburn.getOverview(period, provider, customRange)
       : codeburn.getOverview(period, provider),
     [period, provider, customRange?.from, customRange?.to, claudeConfigSource, scope, deviceAccountKey],
-    { memoKey: activeOverviewKey, coalescePending: true, enabled: !codeburn.onDataChanged || (!ready && !coldTodaySessions) || (!deferSpendOverview && ['overview', 'spend', 'optimize', 'pullRequests'].includes(section)), subscribeChanges: section === 'overview' || section === 'spend', reuseFreshOnReenter: true, retryIncomplete: section === 'overview' || section === 'spend' },
+    { memoKey: activeOverviewKey, coalescePending: true, enabled: !codeburn.onDataChanged || (!ready && !coldTodaySessions) || (!deferSpendOverview && ['overview', 'spend', 'optimize', 'pullRequests'].includes(section)), subscribeChanges: section === 'overview' || section === 'spend', reuseFreshOnReenter: true, throttleLocalChanges: true, retryIncomplete: section === 'overview' || section === 'spend' },
   )
   // Let Sessions settle first, then populate its shared catalog in the background.
   // Missing catalogs and failures get two bounded retries; a user refresh can

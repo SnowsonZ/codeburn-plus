@@ -39,10 +39,11 @@ export type Polled<T> = {
 // visibility catch-up, refresh() — always fetches, so the poll cadence and the
 // manual refresh are unaffected.
 export const POLLED_FRESH_MS = 30_000
-// Local transcripts can stream continuously while an agent is working. A
-// source-change refresh waits for writes to go quiet and cannot run more often
-// than this, so a busy corpus cannot drive a full CLI re-parse every few seconds.
-export const LOCAL_CHANGE_QUIET_MS = 3_000
+// Local transcripts can stream continuously while an agent is working. An
+// opted-in caller (Overview) can pace local-change refreshes to at most one
+// every 30s from the last request start, so a busy corpus cannot drive a full
+// CLI re-parse every few seconds, while continuous writes still get refreshed
+// on that cadence instead of pushing the deadline out.
 export const LOCAL_CHANGE_MIN_INTERVAL_MS = 30_000
 const MAX_MEMO_ENTRIES = 96
 const MAX_MEMO_CHARS = 12_000_000
@@ -422,6 +423,11 @@ export function polledMemoTimestamp(key: string): number | null {
  * screen without a revalidating fetch. Manual refresh, timer ticks, visibility
  * catch-up and key changes still fetch.
  *
+ * `throttleLocalChanges` (default false) paces local-transcript change refreshes
+ * to one per LOCAL_CHANGE_MIN_INTERVAL_MS from the last request start. Without
+ * it, local changes keep the existing short coalescing window. Mirror
+ * publications are already batched and are never throttled.
+ *
  * `cadence` picks the refresh speed. 'live' (the default, and what every caller
  * that passes nothing gets) is the user's chosen cadence from Settings.
  * `{ slowMs }` is a SLOW request: mount, deps change and refresh() still fetch
@@ -440,6 +446,7 @@ export function usePolled<T>(
     cadence?: 'live' | { slowMs: number }
     subscribeChanges?: boolean
     reuseFreshOnReenter?: boolean
+    throttleLocalChanges?: boolean
     retryIncomplete?: boolean
     retryIncompleteMax?: number
     retryIncompleteDelayMs?: number
@@ -727,10 +734,11 @@ export function usePolled<T>(
   }, [degraded, enabled, incompleteRevision, intervalMs, load, loading, opts.retryIncomplete, opts.retryIncompleteMax, opts.retryIncompleteDelayMs])
 
   // Merge bursts and defer an event that arrives during a request until that
-  // request has finished. Local transcript changes wait for a quiet window and
-  // a minimum interval between auto-refreshes; a mirror publication is already
-  // batched and can still advance a pending local refresh. Hidden windows catch
-  // up on return; Manual stays manual.
+  // request has finished. Local transcript changes keep the short coalescing
+  // window by default; only callers that opt in (Overview) pace them from the
+  // last request start. A mirror publication is already batched and can still
+  // advance a pending local refresh. Hidden windows catch up on return; Manual
+  // stays manual.
   useEffect(() => {
     if (!enabled || !opts.subscribeChanges || intervalMs == null || !codeburn?.onDataChanged) return
     let dirty: 'local' | 'mirror' | null = null
@@ -738,7 +746,7 @@ export function usePolled<T>(
     let timer: ReturnType<typeof setTimeout> | null = null
     let dueAt = 0
     let lastEventLoad = 0
-    let lastLocalEventAt = 0
+    const localDueAt = () => lastLoadStartedAt.current + LOCAL_CHANGE_MIN_INTERVAL_MS
     const drain = () => {
       timer = null
       if (stopped || !dirty || document.visibilityState === 'hidden') return
@@ -747,9 +755,9 @@ export function usePolled<T>(
         void pending.then(schedule, schedule)
         return
       }
-      if (dirty !== 'mirror') {
+      if (opts.throttleLocalChanges === true && dirty !== 'mirror') {
+        const due = localDueAt()
         const now = Date.now()
-        const due = Math.max(lastLocalEventAt + LOCAL_CHANGE_QUIET_MS, lastLoadStartedAt.current + LOCAL_CHANGE_MIN_INTERVAL_MS)
         if (now < due) {
           dueAt = due
           timer = setTimeout(drain, due - now)
@@ -763,16 +771,17 @@ export function usePolled<T>(
     const schedule = () => {
       if (stopped || !dirty) return
       const now = Date.now()
-      const next = dirty === 'mirror'
-        ? Math.max(now + 200, lastEventLoad + 1000)
-        : Math.max(now + 200, lastLocalEventAt + LOCAL_CHANGE_QUIET_MS, lastLoadStartedAt.current + LOCAL_CHANGE_MIN_INTERVAL_MS)
-      if (timer != null && dueAt === next) return
+      // Local transcripts can stream continuously. A mirror publication
+      // already represents a batch and can advance a pending local refresh.
+      const next = opts.throttleLocalChanges === true && dirty !== 'mirror'
+        ? Math.max(now + 200, localDueAt())
+        : Math.max(now + 200, lastEventLoad + (dirty === 'mirror' ? 1000 : 5000))
+      if (timer != null && dueAt <= next) return
       if (timer != null) clearTimeout(timer)
       dueAt = next
       timer = setTimeout(drain, next - now)
     }
     const unsubscribe = codeburn.onDataChanged(event => {
-      if (event.source === 'local') lastLocalEventAt = Date.now()
       if (dirty !== 'mirror') dirty = event.source
       schedule()
     })
@@ -784,7 +793,7 @@ export function usePolled<T>(
       document.removeEventListener('visibilitychange', visible)
       unsubscribe()
     }
-  }, [enabled, intervalMs, load, opts.subscribeChanges])
+  }, [enabled, intervalMs, load, opts.subscribeChanges, opts.throttleLocalChanges])
 
   const refresh = useCallback(() => {
     wasDisabled.current = false
