@@ -3,12 +3,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
-const lockState = vi.hoisted(() => ({ real: false, completedByOther: 0 }))
+const lockState = vi.hoisted(() => ({ real: false, completedByOther: 0, lastWaitMs: undefined as number | undefined }))
 vi.mock('../src/cache-refresh-lock.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../src/cache-refresh-lock.js')>()
   return {
     ...original,
     acquireCacheRefreshLock: async (...args: Parameters<typeof original.acquireCacheRefreshLock>) => {
+      lockState.lastWaitMs = args[0]?.waitMs
       if (lockState.completedByOther > 0) { lockState.completedByOther--; return { outcome: 'completed-by-other' as const } }
       return lockState.real ? original.acquireCacheRefreshLock(...args) : { outcome: 'timed-out' as const }
     },
@@ -43,6 +44,7 @@ beforeEach(async () => {
   clearSessionCache()
   lockState.real = false
   lockState.completedByOther = 0
+  lockState.lastWaitMs = undefined
   root = await mkdtemp(join(tmpdir(), 'cb-refresh-timeout-'))
   const home = join(root, 'home')
   const project = join(home, 'projects', 'proj')
@@ -59,6 +61,16 @@ afterEach(async () => {
 })
 
 describe('parseAllSessions warm refresh timeout', () => {
+  it('defers with a refresh_lock_busy error under a bounded wait instead of parsing stale data', async () => {
+    await writeSession(50)
+    expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)
+    await writeSession(5000)
+    clearSessionCache()
+    lockState.real = false
+    await expect(parseAllSessions(undefined, 'claude', { refreshLockWaitMs: 25, deferWhenRefreshLockBusy: true }))
+      .rejects.toMatchObject({ code: 'refresh_lock_busy' })
+    expect(lockState.lastWaitMs).toBe(25)
+  })
   it('serves the prior complete snapshot and leaves the holder cache untouched', async () => {
     await writeSession(50)
     expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)

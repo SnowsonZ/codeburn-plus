@@ -13,6 +13,8 @@ const usage = (date: string, inputTokens = 100, cacheReadTokens = 300) => ({
   date, calls: 1, inputTokens, cacheReadTokens, cacheWriteTokens: 100, outputTokens: 20,
 })
 const report = (...daily: unknown[]) => ({ history: { daily } })
+const reportsOf = (...reports: unknown[]) => ({ reports })
+const sameReports = (value: unknown) => ({ reports: WIDGET_AGENTS.map(() => value) })
 
 describe('desktop widget usage snapshot', () => {
   it('includes cached tokens once and computes the weighted cache hit rate', () => {
@@ -123,7 +125,7 @@ it('writes numerical snapshots using the widget’s own sandbox container', asyn
   const container = path.join(home, 'Library', 'Containers', WIDGET_EXTENSION_ID, 'Data')
   const destination = path.join(container, 'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
   await mkdir(container, { recursive: true })
-  const readUsage = vi.fn(async (_args: string[], _options: { extraEnv?: NodeJS.ProcessEnv }) => report())
+  const readUsage = vi.fn(async (_args: string[], _options: { extraEnv?: NodeJS.ProcessEnv }) => sameReports(report()))
   const readQuota = vi.fn(async () => WIDGET_QUOTA_AGENTS.map(provider => ({
     provider, connection: 'connected' as const,
     primary: { label: 'Weekly', percent: 0, resetsAt: null }, details: [],
@@ -145,7 +147,7 @@ it('writes numerical snapshots using the widget’s own sandbox container', asyn
       expect(snapshot.updatedAt).toBe(snapshot.usage.updatedAt)
       expect(snapshot.updatedAt).toBe(snapshot.quota.updatedAt)
     })
-    expect(readUsage.mock.calls.map(([args]) => args[args.indexOf('--provider') + 1])).toEqual(WIDGET_AGENTS)
+    expect(readUsage.mock.calls.map(([args]) => args)).toEqual([['_widget-usage']])
     expect(readUsage.mock.calls.every(([, options]) => options.extraEnv?.CODEBURN_RECORDED_GIT_ORIGINS_ONLY === '1')).toBe(true)
     expect(readQuota).toHaveBeenCalledOnce()
   } finally {
@@ -159,7 +161,7 @@ it('commits new complete usage while a native key read is awaiting authorization
   const container = path.join(home, 'Library', 'Containers', WIDGET_EXTENSION_ID, 'Data')
   const destination = path.join(container, 'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
   await mkdir(container, { recursive: true })
-  const readUsage = vi.fn(async () => report(usage('2026-11-20')))
+  const readUsage = vi.fn(async () => sameReports(report(usage('2026-11-20'))))
   const readQuota = createWidgetQuotaReader({ timeoutMs: 40, readBackoff: async () => null,
     readKey: async () => new Promise(() => {}),
     pollZcode: async (_signal, read) => { await read(); throw new Error('unreachable') },
@@ -195,7 +197,7 @@ it('publishes fresh usage and other quotas when a required provider is unavailab
     await mkdir(path.dirname(destination), { recursive: true })
     await writeFile(destination, previousSnapshot, { mode: 0o600 })
     const clock = new Date('2026-11-20T12:00:00.000Z')
-    const readUsage = vi.fn(async () => report(usage('2026-11-20')))
+    const readUsage = vi.fn(async () => sameReports(report(usage('2026-11-20'))))
     const readQuota = vi.fn(async () => [
       { provider: 'codex', connection: 'connected', primary: { label: 'Weekly', percent: 0.1, resetsAt: null }, details: [], planLabel: null, footerLines: [] },
       { provider: 'zcode', connection, primary: null, details: [], planLabel: null, footerLines: [] },
@@ -223,7 +225,7 @@ it('publishes fresh usage with no plan rows when every subscription is expired o
   const destination = path.join(home, 'Library', 'Containers', WIDGET_EXTENSION_ID, 'Data', 'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
   await mkdir(path.dirname(destination), { recursive: true })
   const clock = new Date('2026-11-20T12:00:00.000Z')
-  const readUsage = vi.fn(async () => report(usage('2026-11-20')))
+  const readUsage = vi.fn(async () => sameReports(report(usage('2026-11-20'))))
   const readQuota = vi.fn(async () => [
     { provider: 'codex', connection: 'terminalFailure', primary: null, details: [], planLabel: null, footerLines: [] },
     { provider: 'zcode', connection: 'disconnected', primary: null, details: [], planLabel: null, footerLines: [] },
@@ -249,11 +251,12 @@ it('retries an incomplete usage scan within the same round without overlapping s
   const destination = path.join(container, 'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
   await mkdir(container, { recursive: true })
   let active = 0, maxActive = 0, codexCalls = 0
-  const readUsage = vi.fn(async (args: string[]) => {
+  const readUsage = vi.fn(async () => {
     active++; maxActive = Math.max(active, maxActive)
     await new Promise(resolve => setTimeout(resolve, 5))
     active--
-    return args[args.indexOf('--provider') + 1] === 'codex' && ++codexCalls === 1 ? { ...report(), stale: true } : report()
+    codexCalls++
+    return { reports: WIDGET_AGENTS.map((id, index) => id === 'codex' && codexCalls === 1 ? { ...report(), stale: true } : report()) }
   })
   const readQuota = vi.fn(async () => WIDGET_QUOTA_AGENTS.map(provider => ({ provider, connection: 'connected' as const,
     primary: { label: 'Weekly', percent: 0, resetsAt: null }, details: [], planLabel: null, footerLines: [] })))
@@ -273,7 +276,7 @@ it('preserves the previous snapshot after bounded incomplete retries', async () 
   await mkdir(path.dirname(destination), { recursive: true })
   const previous = JSON.stringify({ version: 2, updatedAt: '2020-01-01T00:00:00.000Z' })
   await writeFile(destination, previous)
-  const readUsage = vi.fn(async () => ({ ...report(), hydration: { complete: false } }))
+  const readUsage = vi.fn(async () => sameReports({ ...report(), hydration: { complete: false } }))
   const readQuota = vi.fn(async () => WIDGET_QUOTA_AGENTS.map(provider => ({ provider, connection: 'connected' as const,
     primary: { label: 'Weekly', percent: 0, resetsAt: null }, details: [], planLabel: null, footerLines: [] })))
   const stop = startWidgetSnapshots(home, readUsage, readQuota, { cadenceMs: 60_000, usageRetryDelaysMs: [5, 10] })
@@ -350,7 +353,7 @@ it('merges mirrored remote devices, usage records, and deduplicated multi-accoun
     },
   ]))
 
-  const readUsage = vi.fn(async (_args: string[]) => report(usage(todayStr, 100, 300)))
+  const readUsage = vi.fn(async (_args: string[]) => sameReports(report(usage(todayStr, 100, 300))))
   const readQuota = vi.fn(async () => WIDGET_QUOTA_AGENTS.map(provider => ({
     provider,
     connection: 'connected' as const,
@@ -405,7 +408,7 @@ it('includes Hermes usage from local reports and mirrored daily entries without 
     : report())
   const readUsage = vi.fn(async (args: string[]) => {
     if (args[0] === '_widget-mirror-today') return { day: today, records: [] }
-    return reports[WIDGET_AGENTS.indexOf(args[args.indexOf('--provider') + 1] as typeof WIDGET_AGENTS[number])]
+    return reportsOf(...reports)
   })
   const readQuota = vi.fn(async () => WIDGET_QUOTA_AGENTS.map(provider => ({
     provider, connection: 'connected' as const,
@@ -474,7 +477,7 @@ it('uses mirrored session shards over a larger stale daily cell and keeps daily 
       // while its daily-only zcode cell remains as fallback.
       { day: yesterday, deviceId: 'partial', accountId: 'acct', agent: 'codex', input: 30, cached: 20, tokens: 35 },
     ] }
-    : report())
+    : sameReports(report()))
   const readQuota = vi.fn(async () => WIDGET_QUOTA_AGENTS.map(provider => ({ provider, connection: 'connected' as const,
     primary: { label: 'Weekly', percent: 0, resetsAt: null }, details: [], planLabel: null, footerLines: [] })))
   const stop = startWidgetSnapshots(home, readUsage, readQuota, { now: () => now, mirrorsDir })

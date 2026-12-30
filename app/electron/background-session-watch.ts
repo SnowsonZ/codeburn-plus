@@ -17,6 +17,39 @@ type WatchEntry = {
   names: Set<string> | null
 }
 
+/**
+ * Pure event filter used by the watcher (exported for tests).
+ * - null/empty filenames and directory-only events are ignored;
+ * - SQLite -shm sidecars are ignored (reads mutate them);
+ * - file roots only react to their exact target name, -wal or -journal;
+ * - recursive tree roots react to real files and file-like deletions, never dirs.
+ */
+export function isRelevantSessionEvent(
+  root: string,
+  filename: string | Buffer | null,
+  names: ReadonlySet<string> | null,
+  stat: (path: string) => { isDirectory(): boolean; isFile(): boolean } = statSync,
+): boolean {
+  const raw = typeof filename === 'string' ? filename : null
+  if (!raw) return false
+  const normalized = raw.replace(/\\/g, '/')
+  const base = path.posix.basename(normalized)
+  if (!base || base.endsWith('-shm')) return false
+  if (names) {
+    return names.has(base) || [...names].some(target => base === `${target}-wal` || base === `${target}-journal`)
+  }
+  const full = path.join(root, raw)
+  try {
+    const info = stat(full)
+    if (info.isDirectory()) return false
+    if (info.isFile()) return true
+  } catch { /* deleted/renamed: classify by file shape below */ }
+  // A deleted session file (or WAL/journal) has an extension; a deleted
+  // directory typically does not. Prefer missing an exotic extensionless
+  // delete (the periodic full sweep catches it) over firing on dir churn.
+  return base.includes('.')
+}
+
 export type SessionWatchHandle = {
   /** Refresh watched roots from the manifest-provided list. Returns armed entry count. */
   reload(roots: readonly string[]): number
@@ -28,23 +61,12 @@ export type SessionWatchHandle = {
 /**
  * Watch provider session roots for local writes. macOS fs.watch rides FSEvents
  * for recursive directory trees; file roots (SQLite DBs) watch their parent
- * directory and ignore events for unrelated names. SQLite `-shm` sidecars are
- * ignored because reads update them and would self-trigger a sync loop.
+ * directory and ignore events for unrelated names and -shm read updates.
  */
 export function startSessionRootWatch(onChange: () => void): SessionWatchHandle {
   const entries = new Map<string, WatchEntry>()
   const failures = new Set<string>()
   let closed = false
-
-  const relevantName = (name: string | Buffer | null, names: Set<string> | null): boolean => {
-    const text = typeof name === 'string' ? name : null
-    // Unknown filenames must be treated as relevant; a false positive costs a
-    // debounced check, while a false negative would delay a real change.
-    if (text === null) return true
-    if (text.endsWith('-shm')) return false
-    if (names === null) return true
-    return names.has(text) || [...names].some(target => text === `${target}-wal` || text === `${target}-journal`)
-  }
 
   const closeEntry = (key: string): void => {
     const entry = entries.get(key)
@@ -57,7 +79,7 @@ export function startSessionRootWatch(onChange: () => void): SessionWatchHandle 
     try {
       const entry: WatchEntry = { watcher: null as unknown as FSWatcher, names }
       const watcher = watch(target, { recursive }, (_event, filename) => {
-        if (!closed && relevantName(filename, entry.names)) onChange()
+        if (!closed && isRelevantSessionEvent(target, filename, entry.names)) onChange()
       })
       watcher.on('error', () => {
         failures.add(key)

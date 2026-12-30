@@ -633,6 +633,18 @@ program.command('_widget-mirror-today', { hidden: true })
   process.stdout.write(JSON.stringify({ day: snapshot.usage.day, records: options.days === '7' ? snapshot.usage.records : snapshot.usage.records.filter(record => record.day === snapshot.usage.day) }))
 })
 
+program.command('_widget-usage', { hidden: true })
+  .description('Emit trailing seven-day per-agent usage reports for desktop widgets')
+  .action(async () => {
+    const { loadPricing } = await import('./models.js')
+    // Tokens are pricing-independent; never wait on a network pricing refresh
+    // in the widget's background path.
+    await loadPricing({ allowNetwork: false })
+    const { buildWidgetUsageReports } = await import('./usage-aggregator.js')
+    const reports = await buildWidgetUsageReports(new Date())
+    process.stdout.write(JSON.stringify({ reports }))
+  })
+
 program.hook('preAction', async (thisCommand) => {
   setExactProjectPaths(thisCommand.opts<{ exactProject?: boolean }>().exactProject === true)
   const tz = thisCommand.opts<{ timezone?: string }>().timezone ?? process.env['CODEBURN_TZ']
@@ -658,7 +670,7 @@ program.hook('preAction', async (thisCommand) => {
   if (thisCommand.opts<{ verbose?: boolean }>().verbose) {
     process.env['CODEBURN_VERBOSE'] = '1'
   }
-  await loadCurrency()
+  if (thisCommand.name() !== '_widget-usage') await loadCurrency()
 })
 
 /// Every standalone report (`models`, `sessions`, `export`, `compare`,

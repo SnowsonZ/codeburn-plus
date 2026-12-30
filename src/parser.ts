@@ -6748,6 +6748,19 @@ export type ParseAllSessionsOpts = {
   accounts?: string[]
   mirrorStore?: MirrorStore
   localDevice?: DeviceRef
+  /** Short bounded wait for the warm-cache refresh lock (background sync). */
+  refreshLockWaitMs?: number
+  /** Throw RefreshLockBusyError instead of serving a read-only parse when the lock is busy. */
+  deferWhenRefreshLockBusy?: boolean
+}
+
+/** Raised when a bounded background reader declines to wait behind another writer. */
+export class RefreshLockBusyError extends Error {
+  readonly code = 'refresh_lock_busy'
+  constructor(outcome: 'timed-out' | 'unavailable' = 'timed-out') {
+    super(`warm cache refresh lock busy (${outcome})`)
+    this.name = 'RefreshLockBusyError'
+  }
 }
 
 export async function resolveParserLocalDevice(): Promise<DeviceRef> {
@@ -6884,7 +6897,7 @@ async function parseAllSessionsImpl(
     !opts?.mirrorStore
 
   if (isDefaultLocalOnly) {
-    const parsed = await parseAllSessionsUnfiltered(dateRange, providerFilter)
+    const parsed = await parseAllSessionsUnfiltered(dateRange, providerFilter, opts)
       .then(applyCodexSessionNames)
       .then(projects => applyClaudeIdentities(projects))
     if (opts?.includeAggregateOnly === true) return parsed
@@ -6912,7 +6925,7 @@ async function parseAllSessionsImpl(
     sessionFirstPaintDeferred = false
   }
   if (wantsLocal) {
-    localProjects = await parseAllSessionsUnfiltered(dateRange, providerFilter)
+    localProjects = await parseAllSessionsUnfiltered(dateRange, providerFilter, opts)
       .then(applyCodexSessionNames)
       .then(projects => applyClaudeIdentities(projects))
     reportSignal?.throwIfAborted()
@@ -7032,14 +7045,14 @@ async function parseAllSessionsImpl(
   return excludeAggregateOnlyProjects(attributed, providerFilter)
 }
 
-function parseAllSessionsUnfiltered(dateRange?: DateRange, providerFilter?: string): Promise<ProjectSummary[]> {
+function parseAllSessionsUnfiltered(dateRange?: DateRange, providerFilter?: string, opts?: ParseAllSessionsOpts): Promise<ProjectSummary[]> {
   const scoped = singlePassParse(dateRange, providerFilter)
   if (scoped) return scoped
   // Capture synchronously, before the first await. AsyncLocalStorage keeps all
   // Codex cache reads, dirty writes, and the final flush on this call-time
   // directory even if an embedding host changes the process env mid-parse.
   const codexCacheDir = getCodeburnCacheDir()
-  return withCodexCacheDirectory(codexCacheDir, () => parseAllSessionsInCacheScope(dateRange, providerFilter))
+  return withCodexCacheDirectory(codexCacheDir, () => parseAllSessionsInCacheScope(dateRange, providerFilter, opts))
 }
 
 function canServeCompleteSnapshot(cache: SessionCache, providerFilter?: string, sinceMs?: number): boolean {
@@ -7056,7 +7069,7 @@ export async function isCompleteSessionSnapshotAvailable(dateRange: DateRange, p
   return canServeCompleteSnapshot(diskCache, providerFilter, dateRange.start.getTime())
 }
 
-async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilter?: string): Promise<ProjectSummary[]> {
+async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilter?: string, opts?: ParseAllSessionsOpts): Promise<ProjectSummary[]> {
   // Anchor freshness before any config, cache, or session input is read. A
   // watched-root event that lands while this parse is in flight must remain
   // newer than the resulting memo instead of being blessed retroactively.
@@ -7125,10 +7138,11 @@ async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilte
   // now-warm cache instead of double-parsing. Never a correctness gate: on any
   // doubt it proceeds unlocked.
   if (!isCacheComplete(diskCache, providerFilter, rangeStartMs)) {
-    const hydration = await beginColdHydration(true, interactiveRefreshWaitMs)
+    const hydration = await beginColdHydration(true, interactiveRefreshWaitMs ?? opts?.refreshLockWaitMs)
     if (hydration.waited) diskCache = await loadCache(loadScope, true)
     if (hydration.timedOut) {
       try {
+        if (opts?.deferWhenRefreshLockBusy) throw new RefreshLockBusyError('timed-out')
         const partial = await runParse(key, diskCache, dateRange, providerFilter, { readOnly: true, burstSig, parseStartedAt })
         sessionHydrationComplete = false
         sessionCache.delete(key)
@@ -7162,7 +7176,8 @@ async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilte
     let refresh: RefreshLockOutcome
     const refreshWaitStarted = performance.now()
     try {
-      refresh = await acquireCacheRefreshLock(interactiveRefreshWaitMs === undefined ? undefined : { waitMs: interactiveRefreshWaitMs })
+      const lockWaitMs = interactiveRefreshWaitMs ?? opts?.refreshLockWaitMs
+      refresh = await acquireCacheRefreshLock(lockWaitMs === undefined ? undefined : { waitMs: lockWaitMs })
     } finally {
       stopProgressKeepalive()
     }
@@ -7170,6 +7185,7 @@ async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilte
       process.stderr.write(`codeburn: startup timing refresh-lock=${(performance.now() - refreshWaitStarted).toFixed(1)}ms outcome=${refresh.outcome}\n`)
     }
     if (refresh.outcome === 'timed-out' || refresh.outcome === 'unavailable') {
+      if (opts?.deferWhenRefreshLockBusy) throw new RefreshLockBusyError(refresh.outcome)
       return runParse(key, diskCache, dateRange, providerFilter, { readOnly: true, burstSig, parseStartedAt })
     }
     // Every other outcome reloads, so the original snapshot goes first.

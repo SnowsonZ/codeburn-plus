@@ -130,7 +130,11 @@ export function registerHubCommands(program: Command): void {
       try { antigravityQuota = JSON.parse(process.env.CODEBURN_HUB_ANTIGRAVITY ?? 'null') } catch { /* ignore malformed optional sample */ }
       let zcodeQuota: unknown
       try { zcodeQuota = JSON.parse(process.env.CODEBURN_HUB_ZCODE ?? 'null') } catch { /* ignore malformed optional sample */ }
-      const result = await syncOnce({ force: Boolean(opts.force), urgent: Boolean(opts.urgent), remoteOnly: Boolean(opts.remoteOnly), historyFrom: opts.historyFrom, antigravityQuota, zcodeQuota })
+      const result = await syncOnce({
+        force: Boolean(opts.force), urgent: Boolean(opts.urgent), remoteOnly: Boolean(opts.remoteOnly),
+        historyFrom: opts.historyFrom, antigravityQuota, zcodeQuota,
+        ...(opts.remoteOnly || opts.historyFrom ? {} : { refreshLockWaitMs: 1200, deferWhenRefreshLockBusy: true }),
+      })
       if (!opts.remoteOnly && !opts.urgent && !opts.historyFrom && !result.skipped) {
         // Publish the provider roots so the resident background owner can push
         // local changes on filesystem events instead of polling a full scan.

@@ -763,35 +763,50 @@ export function startWidgetSnapshots(home: string, readUsage: UsageReader, readQ
       const [reports, quotaRows, previousTime, mirrorOverlay] = await Promise.race([
         Promise.all([
           (async () => {
-            const reports: unknown[] = []
-            for (const id of WIDGET_AGENTS) {
-              let report: unknown
-              for (let attempt = 0; ; attempt++) {
-                signal.throwIfAborted()
-                try {
-                  report = await readUsage(
-                    ['status', '--format', 'menubar-json', '--period', 'week', '--provider', id, '--no-optimize', '--no-timeline'],
-                    { priority: 'background', signal, extraEnv: { CODEBURN_RECORDED_GIT_ORIGINS_ONLY: '1' } },
-                  )
-                } catch (error) {
-                  if (!signal.aborted) reportWidgetDiagnostic(diagnostic, { stage: 'usage', result: 'failed', provider: id })
-                  throw error
-                }
-                const days = reportDays(report)
-                if (days && !weekDays(startedAt).some(date => countsFor(days.get(date)).tokens === null)) break
-                if (!signal.aborted) reportWidgetDiagnostic(diagnostic, { stage: 'usage', result: 'incomplete', provider: id })
-                const delay = usageRetryDelays[attempt]
-                if (delay === undefined) throw new Error('Incomplete widget usage')
+            for (let attempt = 0; ; attempt++) {
+              signal.throwIfAborted()
+              let payload: unknown
+              try {
+                payload = await readUsage(
+                  ['_widget-usage'],
+                  { priority: 'background', signal, extraEnv: { CODEBURN_RECORDED_GIT_ORIGINS_ONLY: '1' } },
+                )
+              } catch (error) {
+                if (signal.aborted) throw error
+                for (const id of WIDGET_AGENTS) reportWidgetDiagnostic(diagnostic, { stage: 'usage', result: 'failed', provider: id })
+                const delayOnError = usageRetryDelays[attempt]
+                if (delayOnError === undefined) throw error
                 await new Promise<void>((resolve, reject) => {
                   signal.throwIfAborted()
-                  const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve() }, delay)
+                  const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve() }, delayOnError)
                   const abort = () => { clearTimeout(timer); reject(signal.reason) }
                   signal.addEventListener('abort', abort, { once: true })
                 })
+                continue
               }
-              reports.push(report)
+              const reports = object(payload)?.reports
+              if (Array.isArray(reports) && reports.length === WIDGET_AGENTS.length) {
+                const daysByAgent = reports.map(reportDays)
+                const complete = daysByAgent.every((days, index) => days !== null &&
+                  !weekDays(startedAt).some(date => countsFor(days.get(date)).tokens === null))
+                if (complete) return reports as unknown[]
+                if (!signal.aborted) {
+                  for (let index = 0; index < WIDGET_AGENTS.length; index++) {
+                    if (!daysByAgent[index]) reportWidgetDiagnostic(diagnostic, { stage: 'usage', result: 'incomplete', provider: WIDGET_AGENTS[index]! })
+                  }
+                }
+              } else if (!signal.aborted) {
+                for (const id of WIDGET_AGENTS) reportWidgetDiagnostic(diagnostic, { stage: 'usage', result: 'incomplete', provider: id })
+              }
+              const delay = usageRetryDelays[attempt]
+              if (delay === undefined) throw new Error('Incomplete widget usage')
+              await new Promise<void>((resolve, reject) => {
+                signal.throwIfAborted()
+                const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve() }, delay)
+                const abort = () => { clearTimeout(timer); reject(signal.reason) }
+                signal.addEventListener('abort', abort, { once: true })
+              })
             }
-            return reports
           })(),
           Promise.resolve().then(() => readQuota(signal)).then(rows => {
             if (!completeQuota(rows, startedAt, signal.aborted ? undefined : diagnostic)) throw new Error('Incomplete widget quota')

@@ -27,9 +27,10 @@ it('runs without a GUI, retries offline sync, refreshes quotas and writes remote
           startHubWhyWorker: () => ({ stop() {}, running: () => true }),
           spawnCli: async args => {
             if (args[0] === '_widget-mirror-today') return { day, records:[{day,deviceId:'remote',accountId:'acct',agent:'codex',tokens:10,input:8,cached:3}] }
-            if (args[args.indexOf('--provider')+1] === 'codex') {
-              if (++codexReads === 1) return { stale: true, history:{daily:[]} }
+            if (args[0] === '_widget-usage') {
+              if (++codexReads === 1) return { reports: [{ stale: true, history:{daily:[]} }, ...Array.from({ length: 4 }, () => ({ history:{daily:[]} }))] }
               syncsAtRetry = syncs
+              return { reports: Array.from({ length: 5 }, () => ({ history:{daily:[]} })) }
             }
             return { history:{daily:[]} }
           },

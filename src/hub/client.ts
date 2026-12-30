@@ -10,7 +10,7 @@ import { getCodeburnCacheDir } from '../cache-dir.js'
 import { readConfig, type CodeburnConfig, type HubConfig } from '../config.js'
 import { assignAntigravityFallbackDay, applyDailyAccountRules, loadDailyCache, currentTzKey, toDateString, type DailyEntry } from '../daily-cache.js'
 import { findingClass, findingUSD, scanAndDetect } from '../optimize.js'
-import { parseAllSessions } from '../parser.js'
+import { parseAllSessions, RefreshLockBusyError } from '../parser.js'
 import { collectQuota, type QuotaReport } from '../quota/index.js'
 import { inferSessionProvider } from '../session-output.js'
 import { projectHermesAccountDays } from '../hermes-account-days.js'
@@ -52,6 +52,10 @@ export type SyncOnceOptions = {
   urgent?: boolean
   /** Skip local collection and push; pull remote bundles and advance only the pull cursor. */
   remoteOnly?: boolean
+  /** Short bounded wait for the shared session-cache refresh lock; skip on timeout. */
+  refreshLockWaitMs?: number
+  /** Throw/skip when the refresh lock is busy instead of serving a read-only parse. */
+  deferWhenRefreshLockBusy?: boolean
   /** Inclusive local calendar date for an explicit historical session backfill. */
   historyFrom?: string
   antigravityQuota?: unknown
@@ -362,7 +366,13 @@ async function collectLocalPushData(
     // A forced resync sends complete history so the Hub can supersede stale
     // calls (including a deleted leading prefix) in existing session shards.
     const completeHistory = opts.force === true && !opts.historyFrom
-    const parsed = await parseAllSessions(completeHistory ? undefined : range, 'all')
+    const parseOpts = opts.refreshLockWaitMs !== undefined || opts.deferWhenRefreshLockBusy
+      ? {
+          ...(opts.refreshLockWaitMs !== undefined ? { refreshLockWaitMs: opts.refreshLockWaitMs } : {}),
+          ...(opts.deferWhenRefreshLockBusy ? { deferWhenRefreshLockBusy: true } : {}),
+        }
+      : undefined
+    const parsed = await parseAllSessions(completeHistory ? undefined : range, 'all', parseOpts)
     attributedProjects = await applyAccounts(parsed, { deviceId: device.id, deviceName: device.name, config: syncConfig })
     const sinceMs = sinceCursor ? Date.parse(sinceCursor) : NaN
     const allAttributedSessions = attributedProjects.flatMap(p => p.sessions)
@@ -465,8 +475,15 @@ async function collectLocalPushData(
       'all',
       undefined,
       undefined,
-      { devices: ['local'], localDevice: device },
-    ).catch(() => null)
+      {
+        devices: ['local'], localDevice: device,
+        ...(opts.refreshLockWaitMs !== undefined ? { refreshLockWaitMs: opts.refreshLockWaitMs } : {}),
+        ...(opts.deferWhenRefreshLockBusy ? { deferWhenRefreshLockBusy: true } : {}),
+      },
+    ).catch((err) => {
+      if (err instanceof RefreshLockBusyError) throw err
+      return null
+    })
     if (yieldSummary && yieldSummary.details.length > 0) {
       yieldRecords = yieldSummary.details.map(d => {
         const meta = sessionMetaById.get(d.sessionId)
@@ -723,6 +740,9 @@ export async function syncOnce(opts: SyncOnceOptions = {}): Promise<SyncOnceResu
         const scanOpts = opts.historyFrom ? { ...opts, urgent: false, dailyEntries: undefined, yieldRecords: undefined, optimizeFindings: undefined, quotaSnapshots: undefined, antigravityQuota: undefined, zcodeQuota: undefined, includeQuota: false } : opts
         localData = await collectLocalPushData(hubDevice, config, sinceCursor, scanOpts, nowIso, !!hubCursors[hub.id], statePath)
       } catch (err) {
+        if (err instanceof RefreshLockBusyError) {
+          return { ok: false, pushedSessions: 0, pulledBundles: 0, error: 'sync_refresh_lock_busy' }
+        }
         const message = redactSensitiveText(err instanceof Error ? err.message : String(err), 200)
         if (!opts.historyFrom) await writeSyncState({ ...state, lastSyncError: message }, statePath).catch(() => {})
         return { ok: false, pushedSessions: 0, pulledBundles: 0, error: message }

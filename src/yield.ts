@@ -25,6 +25,8 @@ export type ComputeYieldOpts = {
   accounts?: string[]
   mirrorStore?: MirrorStore
   localDevice?: DeviceRef
+  refreshLockWaitMs?: number
+  deferWhenRefreshLockBusy?: boolean
 }
 
 export type YieldSummary = {
@@ -626,13 +628,18 @@ export async function computeYield(
   }
 
   if (wantsLocal) {
+    const lockOpts = {
+      ...(opts?.refreshLockWaitMs !== undefined ? { refreshLockWaitMs: opts.refreshLockWaitMs } : {}),
+      ...(opts?.deferWhenRefreshLockBusy ? { deferWhenRefreshLockBusy: true } : {}),
+    }
     const parsed = await parseAllSessions(range, provider, hasRemoteOrAccount
       ? {
           devices: ['local'],
           ...(normalizedAccounts?.length ? { accounts: normalizedAccounts } : {}),
           ...(opts?.localDevice ? { localDevice: opts.localDevice } : {}),
+          ...lockOpts,
         }
-      : undefined)
+      : (Object.keys(lockOpts).length > 0 ? lockOpts : undefined))
     await reportUnmatchedProjectPatterns(parsed, projectFilter, excludeFilter, () => cachedProjectIdentitiesForRange(range))
     const projects = filterProjectsByName(parsed, projectFilter, excludeFilter)
 

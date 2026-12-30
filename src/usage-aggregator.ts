@@ -357,6 +357,9 @@ export type PeriodInfo = { range: DateRange; label: string }
 export type AggregateOpts = {
   /** Only the opted-in desktop serve status request may request these fields. */
   desktopReports?: boolean
+  /** Bounded background-reader lock policy (widget reports). */
+  refreshLockWaitMs?: number
+  deferWhenRefreshLockBusy?: boolean
   provider?: string
   project?: string[]
   exclude?: string[]
@@ -1666,7 +1669,11 @@ async function prepareHistory(
   const reconcileHermes = hasHermesBillingMappings(localContext.config) && (hasNamedAccountFilter || pf === 'hermes' || localContext.config.harnessAccountFallback === true)
   const unresolvedHermesDays = new Set<string>()
   const historyDays = includesLocal && reconcileHermes
-    ? await projectHermesAccountDays(loadedCache.days, localContext.config, localContext.deviceId, localContext.config.deviceName).catch(() => loadedCache.days)
+    ? await projectHermesAccountDays(loadedCache.days, localContext.config, localContext.deviceId, localContext.config.deviceName,
+        {
+          ...(opts.refreshLockWaitMs !== undefined ? { refreshLockWaitMs: opts.refreshLockWaitMs } : {}),
+          ...(opts.deferWhenRefreshLockBusy ? { deferWhenRefreshLockBusy: true } : {}),
+        }).catch(error => { if (opts.deferWhenRefreshLockBusy && error instanceof Error && error.name === 'RefreshLockBusyError') throw error; return loadedCache.days })
     : loadedCache.days
   const scopedClaudeDates = new Set((localContext.config.accountBackfillRules ?? [])
     .filter(rule => rule.provider.toLowerCase() === 'claude' && rule.deviceId === localContext.deviceId && rule.configDir && /^\d{4}-\d{2}-\d{2}$/.test(rule.dailyDate ?? '') && Number.isFinite(Date.parse(rule.from)) && Number.isFinite(Date.parse(rule.until)) && Date.parse(rule.from) < Date.parse(rule.until))
@@ -3353,4 +3360,63 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   }
 
   return payload
+}
+
+export const WIDGET_USAGE_PROVIDERS = ['codex', 'zcode', 'antigravity', 'opencode', 'hermes'] as const
+
+export type WidgetUsageReport = {
+  stale?: true
+  history: {
+    daily: Array<{
+      date: string
+      inputTokens: number
+      outputTokens: number
+      cacheReadTokens: number
+      cacheWriteTokens: number
+      [key: string]: unknown
+    }>
+  }
+}
+
+/**
+ * One-shot multi-agent daily token reports for the desktop/macOS widget.
+ * Replaces five per-provider `status --format menubar-json` processes with one
+ * parse of today's live sources plus the durable daily cache for closed days.
+ * Only the trailing seven local calendar days are emitted, matching what the
+ * widget consumes (`reportDays` reads `history.daily`).
+ */
+export async function buildWidgetUsageReports(now: Date = new Date()): Promise<WidgetUsageReport[]> {
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const todayStr = toDateString(todayStart)
+  const yesterdayStr = toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))
+  const historyStartStr = toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - BACKFILL_DAYS))
+  const weekStartStr = toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6))
+
+  const localContext = await localAttributionContext()
+  const links = reportBillingLinks(localContext.config)
+  // Mirror the provider-scoped status path's durable cache preparation once.
+  const history = await prepareHistory({
+    provider: 'hermes', refreshLockWaitMs: 1800, deferWhenRefreshLockBusy: true,
+  }, localContext, historyStartStr, todayStr, todayStr)
+  const allCacheDays = getDaysInRange(history.cache, historyStartStr, yesterdayStr)
+
+  const parseScopeOpts = {
+    ...(localContext.config.harnessAccountFallback === true || links ? { projectHarnessAccounts: true } : {}),
+  }
+  const todayProjects = await parseAllSessions({ start: todayStart, end: now }, 'all', {
+    includeAggregateOnly: true, refreshLockWaitMs: 1800, deferWhenRefreshLockBusy: true,
+    ...parseScopeOpts,
+  })
+  const freshHistory = aggregateProjectsIntoDays(todayProjects)
+    .filter(day => day.date >= historyStartStr && day.date <= todayStr)
+  const stale = !isSessionHydrationComplete()
+
+  return WIDGET_USAGE_PROVIDERS.map(provider => {
+    const days = overlayProviderDaySlices(allCacheDays, freshHistory, provider)
+    const rows = dailyEntriesToHistory(days).filter(row => row.date >= weekStartStr && row.date <= todayStr)
+    return {
+      ...(stale ? { stale: true as const } : {}),
+      history: { daily: rows as WidgetUsageReport['history']['daily'] },
+    }
+  })
 }
