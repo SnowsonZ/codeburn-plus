@@ -156,6 +156,10 @@ export type CachedFile = {
   // RETRYABLE_FAILURE_LIMIT the entry is marked failed, keeps its rows, and is
   // not re-fetched again until the next day.
   retryableFailures?: number
+  // Antigravity: wall-clock ms of the last completed parse attempt for this
+  // fingerprint, including attempts that produced no calls. An unchanged empty
+  // conversation is retried on a backoff instead of on every refresh.
+  checkedAt?: number
   // Rich-session-capture, Claude session-level.
   // `title` is the LAST `ai-title` entry's text; `prLinks` accumulates every
   // `pr-link` entry's URL. `isSidechain` is true when any entry is a sidechain:
@@ -1355,6 +1359,7 @@ function validateCachedFile(f: unknown): f is CachedFile {
     && isOptionalBool(o['failed'])
     && isOptionalString(o['failedAt'])
     && isOptionalNum(o['retryableFailures'])
+    && isOptionalNum(o['checkedAt'])
     && isOptionalString(o['parentSessionId'])
     && isOptionalStringRecord(o['agentSpawnLinks'])
     && (o['ambiguousSpawnAgentIds'] === undefined || isStringArray(o['ambiguousSpawnAgentIds']))

@@ -11,6 +11,7 @@ import {
   isSqliteReadonlyError,
   openDatabase,
   sqliteSupportsUriFilenames,
+  sweepSqliteReadonlyCache,
 } from '../src/sqlite.js'
 import {
   discoverSqliteSessions,
@@ -337,6 +338,87 @@ describe('SQLite read-only parent fallback', () => {
 
     expect(existsSync(predecessor)).toBe(false)
     expect(cachedDatabaseFiles()).toHaveLength(1)
+  })
+
+  it('sweeps only aged sqlite-ro derives, keeping current and one recent fallback', () => {
+    const cacheDir = join(cacheRoot, 'sqlite-ro')
+    mkdirSync(cacheDir, { recursive: true })
+    const now = Date.now()
+    const aged = new Date(now - 2 * 60 * 60 * 1000)
+    const dayAged = new Date(now - 25 * 60 * 60 * 1000)
+    const srcA = 'a'.repeat(32)
+    const srcB = 'b'.repeat(32)
+    const names = {
+      aCurrent: `${srcA}.${'1'.repeat(16)}.db`,
+      aFallback: `${srcA}.${'2'.repeat(16)}.db`,
+      aOldest: `${srcA}.${'3'.repeat(16)}.db`,
+      bCurrent: `${srcB}.${'4'.repeat(16)}.db`,
+      bOld: `${srcB}.${'5'.repeat(16)}.db`,
+      oldTemp: `${srcA}.${'6'.repeat(16)}.db.tmp-999-abcdef`,
+      oldTempWal: `${srcA}.${'6'.repeat(16)}.db.tmp-999-abcdef-wal`,
+      freshTemp: `${srcA}.${'7'.repeat(16)}.db.tmp-1234-cafebabe`,
+      orphanWal: `${srcA}.${'8'.repeat(16)}.db-wal`,
+      orphanShm: `${srcA}.${'8'.repeat(16)}.db-shm`,
+      unrelated: 'notes.txt',
+      anotherCacheDir: join(cacheRoot, 'mirrors', 'watch-roots.json'),
+    }
+    mkdirSync(join(cacheRoot, 'mirrors'), { recursive: true })
+    for (const name of Object.values(names)) {
+      const target = name.startsWith(cacheRoot) ? name : join(cacheDir, name)
+      mkdirSync(join(target, '..'), { recursive: true })
+      writeFileSync(target, name)
+    }
+    utimesSync(join(cacheDir, names.aCurrent), new Date(now - 1000), new Date(now - 1000))
+    utimesSync(join(cacheDir, names.aFallback), new Date(now - 2000), new Date(now - 2000))
+    utimesSync(join(cacheDir, names.aOldest), new Date(now - 3000), new Date(now - 3000))
+    utimesSync(join(cacheDir, names.bCurrent), new Date(now - 1000), new Date(now - 1000))
+    utimesSync(join(cacheDir, names.bOld), dayAged, dayAged)
+    utimesSync(join(cacheDir, names.oldTemp), aged, aged)
+    utimesSync(join(cacheDir, names.oldTempWal), aged, aged)
+    utimesSync(join(cacheDir, names.orphanWal), aged, aged)
+    utimesSync(join(cacheDir, names.orphanShm), aged, aged)
+
+    const stats = sweepSqliteReadonlyCache({ cacheDir, now })
+
+    expect(stats.removedTemps).toBe(2)
+    expect(existsSync(join(cacheDir, names.oldTemp))).toBe(false)
+    expect(existsSync(join(cacheDir, names.oldTempWal))).toBe(false)
+    expect(existsSync(join(cacheDir, names.freshTemp))).toBe(true)
+    expect(existsSync(join(cacheDir, names.aCurrent))).toBe(true)
+    expect(existsSync(join(cacheDir, names.aFallback))).toBe(true)
+    expect(existsSync(join(cacheDir, names.aOldest))).toBe(false)
+    expect(existsSync(join(cacheDir, names.bCurrent))).toBe(true)
+    expect(existsSync(join(cacheDir, names.bOld))).toBe(false)
+    expect(existsSync(join(cacheDir, names.orphanWal))).toBe(false)
+    expect(existsSync(join(cacheDir, names.orphanShm))).toBe(false)
+    // Unrelated files and sibling cache dirs are never touched.
+    expect(existsSync(join(cacheDir, names.unrelated))).toBe(true)
+    expect(existsSync(names.anotherCacheDir)).toBe(true)
+  })
+
+  it('enforces a byte budget with LRU while protecting each source current copy', () => {
+    const cacheDir = join(cacheRoot, 'sqlite-ro')
+    mkdirSync(cacheDir, { recursive: true })
+    const now = Date.now()
+    const big = Buffer.alloc(100)
+    const srcA = 'a'.repeat(32)
+    const srcB = 'b'.repeat(32)
+    const entries = [
+      { name: `${srcA}.${'1'.repeat(16)}.db`, mtime: now - 4000 },
+      { name: `${srcA}.${'2'.repeat(16)}.db`, mtime: now - 1000 },
+      { name: `${srcB}.${'3'.repeat(16)}.db`, mtime: now - 3000 },
+    ]
+    for (const entry of entries) {
+      const target = join(cacheDir, entry.name)
+      writeFileSync(target, big)
+      utimesSync(target, new Date(entry.mtime), new Date(entry.mtime))
+    }
+    const stats = sweepSqliteReadonlyCache({ cacheDir, now, maxBytes: 250 })
+    // Keep srcA current (100) + srcB current (100), drop the oldest non-current.
+    expect(stats.keptCopies).toBe(2)
+    expect(existsSync(join(cacheDir, entries[0]!.name))).toBe(false)
+    expect(existsSync(join(cacheDir, entries[1]!.name))).toBe(true)
+    expect(existsSync(join(cacheDir, entries[2]!.name))).toBe(true)
   })
 
   it('says so instead of going quiet when the cache copy cannot be written', ({ skip }) => {

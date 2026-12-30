@@ -17,7 +17,7 @@ import { getConfigFilePath } from './config.js'
 import type { ParseReuseValidation } from './parser.js'
 import { desktopHistory, type DesktopHistory, SERVE_HYDRATION_ENV } from './usage-aggregator.js'
 import { suppressProjectFilterWarnings } from './project-filter-warnings.js'
-import { isPathBlocked } from './sqlite.js'
+import { isPathBlocked, maybeSweepSqliteReadonlyCache } from './sqlite.js'
 import { codexSessionIndexFingerprint } from './codex-session-index.js'
 import { MirrorStore } from './hub/mirror-store.js'
 import { narrowProviderWatchRoots } from './hub/watch-roots.js'
@@ -765,6 +765,10 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
   // Every stderr write becomes a progress frame below, so the project-filter
   // warning has to stay quiet for the life of this process.
   suppressProjectFilterWarnings()
+  // A resident child outlives individual commands; sweep aged SQLite cache
+  // copies/temps periodically in addition to the preAction startup pass.
+  const readonlySweepTimer = setInterval(() => maybeSweepSqliteReadonlyCache(), 10 * 60 * 1000)
+  readonlySweepTimer.unref?.()
   // Panel bursts (the app fetching every panel for one period) reuse a parse
   // whose through-now range end differs by less than this window, instead of
   // re-running the discovery sweep per panel. Serve-only: one-shot CLI runs
@@ -1270,6 +1274,7 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
     ])
     clearTimeout(watcherTimer)
     rootReuseValidation = null
+    clearInterval(readonlySweepTimer)
     pricingWatcher?.close()
     clearTimeout(sourceChangeTimer)
     try {

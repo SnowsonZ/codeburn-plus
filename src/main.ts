@@ -42,6 +42,7 @@ import { getSharingDir, loadRemotes, saveRemotes } from './sharing/store.js'
 import type { UsageQuery } from './sharing/share-server.js'
 import { formatDateRangeLabel, parseDateRangeFlags, parseDayFlag, parseDaysFlag, getDateRange, periodInfoFromQuery, toPeriod, type Period } from './cli-date.js'
 import { runOptimize } from './optimize.js'
+import { maybeSweepSqliteReadonlyCache } from './sqlite.js'
 import { registerActCommands } from './act/cli.js'
 import { registerGuardCommands } from './guard/cli.js'
 import { registerSyncCommands } from './sync/cli.js'
@@ -647,6 +648,7 @@ program.command('_widget-usage', { hidden: true })
 
 program.hook('preAction', async (thisCommand) => {
   setExactProjectPaths(thisCommand.opts<{ exactProject?: boolean }>().exactProject === true)
+  maybeSweepSqliteReadonlyCache()
   const tz = thisCommand.opts<{ timezone?: string }>().timezone ?? process.env['CODEBURN_TZ']
   if (tz) {
     try {

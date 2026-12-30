@@ -3519,8 +3519,9 @@ function getOrCreateProviderSection(cache: SessionCache, provider: string): Prov
 
 function cachedFileNeedsProviderReparse(providerName: string, sourcePath: string, cached: CachedFile): boolean {
   // Antigravity data comes from the live server, not from the conversation file.
-  // A 0-turn cache entry may just mean the server was unavailable last run.
-  if (providerName === 'antigravity') return shouldReparseAntigravitySource(sourcePath, cached.turns.length)
+  // A 0-turn cache entry may just mean the server was unavailable last run, so
+  // it is retried on a backoff rather than on every refresh.
+  if (providerName === 'antigravity') return shouldReparseAntigravitySource(sourcePath, cached.turns.length, cached.checkedAt)
 
   // A Devin transcript (read only when sessions.db is unusable) is enriched
   // from sessions.db, which its fingerprint does not track, so it always
@@ -4233,6 +4234,10 @@ export async function parseProviderSources(
           deferredRetryableSource = true
         }
         didParse = true
+        if (providerName === 'antigravity') {
+          const installed = section.files[source.path]
+          if (installed) installed.checkedAt = Date.now()
+        }
         markCacheDirty(diskCache, providerName, source.path)
       } catch (err) {
         if (isSqliteBusyError(err) || isHermesLedgerPublicationError(err) || err instanceof RetryableSourceError) {

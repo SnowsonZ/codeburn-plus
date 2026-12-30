@@ -597,8 +597,20 @@ describe('antigravity provider helpers', () => {
     const statusLinePath = getAntigravityStatusLineEventsPath()
 
     expect(shouldReparseAntigravitySource(statusLinePath, 1)).toBe(true)
+    expect(shouldReparseAntigravitySource(statusLinePath, 0, Date.now(), Date.now())).toBe(true)
     expect(shouldReparseAntigravitySource('/tmp/antigravity/conversation.pb', 0)).toBe(true)
     expect(shouldReparseAntigravitySource('/tmp/antigravity/conversation.pb', 1)).toBe(false)
+  })
+
+  it('backs off unchanged empty Antigravity sources after a parse attempt', () => {
+    const now = 1_800_000_000_000
+    const dbPath = '/tmp/antigravity/conversation.db'
+    expect(shouldReparseAntigravitySource(dbPath, 0, now - 60_000, now)).toBe(false)
+    expect(shouldReparseAntigravitySource(dbPath, 0, now - 60 * 60 * 1000 + 1, now)).toBe(false)
+    expect(shouldReparseAntigravitySource(dbPath, 0, now - 60 * 60 * 1000 - 1, now)).toBe(true)
+    // A cached non-empty conversation still reparses immediately when its
+    // cascade came from the previous cache version.
+    expect(shouldReparseAntigravitySource(dbPath, 1, now, now)).toBe(false)
   })
 
   it('parses current Antigravity CLI SQLite conversations with non-zero token usage', async () => {

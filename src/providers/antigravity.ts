@@ -172,6 +172,9 @@ type CachedCascade = {
   mtimeMs: number
   sizeBytes: number
   calls: ParsedProviderCall[]
+  // Project path read from the conversation source, cached so a warm parse
+  // does not reopen the source database on every refresh. null = none found.
+  workspacePath?: string | null
 }
 
 type AntigravityCache = {
@@ -1629,10 +1632,25 @@ async function parseStatusLineCalls(source: SessionSource, seenKeys: Set<string>
   return results
 }
 
-export function shouldReparseAntigravitySource(path: string, cachedTurnCount: number): boolean {
-  if (cachedTurnCount === 0) return true
+/// How long an unchanged empty Antigravity source is trusted before retrying.
+/// Most conversation DBs legitimately hold no billable calls; retrying all of
+/// them on every parse cost seconds per refresh. New or changed files still
+/// parse immediately by fingerprint, and a transient server miss retries once
+/// this window passes.
+export const ANTIGRAVITY_EMPTY_SOURCE_RETRY_MS = 60 * 60 * 1000
+
+export function shouldReparseAntigravitySource(
+  path: string,
+  cachedTurnCount: number,
+  checkedAt?: number,
+  now: number = Date.now(),
+): boolean {
+  if (isAntigravityStatusLineEventsPath(path)) return true
+  if (cachedTurnCount === 0) {
+    return checkedAt === undefined || !(checkedAt > now - ANTIGRAVITY_EMPTY_SOURCE_RETRY_MS)
+  }
   if (cacheStates.get(currentCacheDir())?.cache.cascades[antigravityCascadeIdFromPath(path)]?.mtimeMs === -1) return true
-  return isAntigravityStatusLineEventsPath(path)
+  return false
 }
 
 // Loads the results cache before the session cache decides which sources to
@@ -1773,6 +1791,16 @@ function withFallbackTimestamp(call: ParsedProviderCall, fallbackTimestamp: stri
   return call.timestamp ? call : { ...call, timestamp: fallbackTimestamp }
 }
 
+/// Resolve a cascade's project path for a cached hit without reopening the
+/// source database when it is already known from an earlier parse.
+async function cachedWorkspacePath(cached: CachedCascade, sourcePath: string): Promise<string | undefined> {
+  if (cached.workspacePath !== undefined) return cached.workspacePath ?? undefined
+  const existing = cached.calls.find(call => call.projectPath)?.projectPath
+  const projectPath = existing ?? await extractWorkspacePath(sourcePath)
+  cached.workspacePath = projectPath ?? null
+  return projectPath
+}
+
 function createParser(source: SessionSource, seenKeys: Set<string>): SessionParser {
   return {
     async *parse(): AsyncGenerator<ParsedProviderCall> {
@@ -1791,11 +1819,11 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
       const s = await stat(source.path).catch(() => null)
       if (!s) return
 
-      const projectPath = await extractWorkspacePath(source.path)
       const fallbackTimestamp = new Date(s.mtimeMs).toISOString()
 
       const cached = cache.cascades[cascadeId]
       if (cached && cached.mtimeMs === s.mtimeMs && cached.sizeBytes === s.size && cached.calls.length > 0) {
+        const projectPath = await cachedWorkspacePath(cached, source.path)
         for (const call of cached.calls) {
           applyAntigravityProject(call, source, projectPath)
           if (seenKeys.has(call.deduplicationKey)) continue
@@ -1807,6 +1835,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
 
       const sqliteResults = await parseSqliteGenMetadataCalls(source.path, cascadeId)
       if (sqliteResults.length > 0) {
+        const projectPath = await extractWorkspacePath(source.path)
         assignStableTimestamps(sqliteResults, cached?.calls, fallbackTimestamp)
         for (const call of sqliteResults) {
           applyAntigravityProject(call, source, projectPath)
@@ -1816,6 +1845,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
           mtimeMs: s.mtimeMs,
           sizeBytes: s.size,
           calls: sqliteResults,
+          workspacePath: projectPath ?? null,
         }
         state.dirty = true
 
@@ -1833,6 +1863,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
           ? await adoptPreviousVersionCascade(currentCacheDir(), state, cascadeId)
           : undefined)
         if (fallback) {
+          const projectPath = await cachedWorkspacePath(fallback, source.path)
           for (const call of fallback.calls) {
             applyAntigravityProject(call, source, projectPath)
             if (seenKeys.has(call.deduplicationKey)) continue
@@ -1852,6 +1883,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
         )
       } catch {
         if (cached) {
+          const projectPath = await cachedWorkspacePath(cached, source.path)
           for (const call of cached.calls) {
             applyAntigravityProject(call, source, projectPath)
             if (seenKeys.has(call.deduplicationKey)) continue
@@ -1864,6 +1896,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
 
       const userMessage = await extractAntigravityUserPrompt(cascadeId, source.path)
       const results = buildCallsFromGeneratorMetadata(cascadeId, metadata, modelMap, userMessage)
+      const projectPath = results.length > 0 ? await extractWorkspacePath(source.path) : undefined
       assignStableTimestamps(results, cached?.calls, fallbackTimestamp)
       for (const call of results) {
         applyAntigravityProject(call, source, projectPath)
@@ -1873,6 +1906,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
         mtimeMs: s.mtimeMs,
         sizeBytes: s.size,
         calls: results,
+        workspacePath: projectPath ?? null,
       }
       state.dirty = true
 

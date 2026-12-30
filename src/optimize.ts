@@ -1,13 +1,13 @@
 import chalk from 'chalk'
 import stripAnsi from 'strip-ansi'
 import { createHash } from 'crypto'
-import { readdir, stat } from 'fs/promises'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'fs/promises'
 import { existsSync, statSync } from 'fs'
 import { basename, join } from 'path'
 import { homedir } from 'os'
 
 import { isReadShapedBashCommand } from './bash-utils.js'
-import { fileFacts, type FactsPass } from './scan-facts.js'
+import { FACTS_VERSION, factsDir, fileFacts, type FactsPass } from './scan-facts.js'
 import { EDIT_TOOLS } from './classifier.js'
 import { foldParsedLine, readSessionLines, readSessionFileSync } from './fs-utils.js'
 import { discoverAllSessions, providerDisplayName } from './providers/index.js'
@@ -1166,9 +1166,29 @@ type ScanMemoEntry = {
 const scanFileMemo = new Map<string, ScanMemoEntry>()
 let scanFileMemoBytes = 0
 
+// Aggregated transcript scan keyed by the corpus fingerprint (file identity +
+// range + provider). The per-file facts cache already makes a changed file
+// incremental; this cache skips re-reading every unchanged file's facts on a
+// fresh process or after the resident memo is released. Detectors still run
+// fresh on every call, so mutable config is never cached here.
+const SCAN_DATA_CACHE_VERSION = 1
+const SCAN_DATA_CACHE_MAX_FILES = 8
+type CachedScanData = {
+  version: number
+  fingerprint: string
+  factsVersion: number
+  toolCalls: ToolCall[]
+  cwds: string[]
+  apiCalls: ApiCallMeta[]
+  commandNames: string[]
+  openers: SessionOpener[]
+}
+let scanDataMemo: { fingerprint: string; data: ScanData } | null = null
+
 export function clearScanFileMemo(): void {
   scanFileMemo.clear()
   scanFileMemoBytes = 0
+  scanDataMemo = null
 }
 
 export function scanFileMemoStats(): { entries: number; bytes: number } {
@@ -1364,6 +1384,92 @@ export async function scanJsonlFileMemoized(
   return rangeProjection(entry, dateRange, recentCutoffMs)
 }
 
+function scanCorpusFingerprint(
+  tasks: ReadonlyArray<{ file: string; project: string; identity: { size: number; mtimeMs: number } | null }>,
+  dateRange: DateRange | undefined,
+  provider: string | undefined,
+): string | null {
+  if (tasks.some(task => task.identity === null)) return null
+  const hash = createHash('sha256')
+  hash.update(`${SCAN_DATA_CACHE_VERSION}\0${FACTS_VERSION}\0${provider ?? 'all'}\0${dateRange?.start.getTime() ?? ''}\0${dateRange?.end.getTime() ?? ''}\0`)
+  for (const task of tasks) {
+    hash.update(`${task.file}\0${task.project}\0${task.identity!.size}\0${task.identity!.mtimeMs}\0`)
+  }
+  return hash.digest('hex')
+}
+
+function scanDataCachePath(fingerprint: string): string {
+  return join(factsDir(), 'optimize-scan', `${fingerprint}.json`)
+}
+
+function restoreScanDataRecent(data: ScanData, recentCutoffMs: number): ScanData {
+  for (const call of data.toolCalls) call.recent = isRecentAt(call.tsMs, recentCutoffMs)
+  for (const call of data.apiCalls) call.recent = isRecentAt(call.tsMs, recentCutoffMs)
+  return data
+}
+
+async function readCachedScanData(fingerprint: string, recentCutoffMs: number): Promise<ScanData | null> {
+  let raw: string
+  try {
+    raw = await readFile(scanDataCachePath(fingerprint), 'utf-8')
+  } catch {
+    return null
+  }
+  try {
+    const stored = JSON.parse(raw) as Partial<CachedScanData>
+    if (stored.version !== SCAN_DATA_CACHE_VERSION || stored.fingerprint !== fingerprint ||
+        stored.factsVersion !== FACTS_VERSION ||
+        !Array.isArray(stored.toolCalls) || !Array.isArray(stored.cwds) ||
+        !Array.isArray(stored.apiCalls) || !Array.isArray(stored.commandNames) ||
+        !Array.isArray(stored.openers)) return null
+    return restoreScanDataRecent({
+      toolCalls: stored.toolCalls,
+      projectCwds: new Set(stored.cwds),
+      apiCalls: stored.apiCalls,
+      commandNames: stored.commandNames,
+      openers: stored.openers,
+    }, recentCutoffMs)
+  } catch {
+    return null
+  }
+}
+
+async function writeCachedScanData(fingerprint: string, data: ScanData): Promise<void> {
+  const dir = join(factsDir(), 'optimize-scan')
+  const target = scanDataCachePath(fingerprint)
+  const temp = `${target}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`
+  try {
+    await mkdir(dir, { recursive: true })
+    const payload: CachedScanData = {
+      version: SCAN_DATA_CACHE_VERSION,
+      fingerprint,
+      factsVersion: FACTS_VERSION,
+      toolCalls: data.toolCalls,
+      cwds: [...data.projectCwds],
+      apiCalls: data.apiCalls,
+      commandNames: data.commandNames,
+      openers: data.openers,
+    }
+    await writeFile(temp, JSON.stringify(payload), 'utf-8')
+    await rename(temp, target)
+    // A changed corpus leaves its old key behind; keep the directory bounded
+    // by dropping the oldest entries past the cap.
+    const names = (await readdir(dir)).filter(name => name.endsWith('.json'))
+    if (names.length > SCAN_DATA_CACHE_MAX_FILES) {
+      const stats = await Promise.all(names.map(async name => {
+        try { return { name, mtimeMs: (await stat(join(dir, name))).mtimeMs } } catch { return null }
+      }))
+      const sorted = stats.filter((entry): entry is { name: string; mtimeMs: number } => entry !== null)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      for (const entry of sorted.slice(SCAN_DATA_CACHE_MAX_FILES)) {
+        await rm(join(dir, entry.name), { force: true }).catch(() => undefined)
+      }
+    }
+  } catch {
+    await rm(temp, { force: true }).catch(() => undefined)
+  }
+}
+
 async function scanSessions(dateRange?: DateRange, provider?: string): Promise<ScanData> {
   if (!providerCoversClaude(provider)) {
     return { toolCalls: [], projectCwds: new Set(), apiCalls: [], commandNames: [], openers: [] }
@@ -1391,6 +1497,17 @@ async function scanSessions(dateRange?: DateRange, provider?: string): Promise<S
   // reads the same window and a memoized file is stamped with the same verdict
   // a freshly read one would get.
   const recentCutoffMs = Date.now() - RECENT_WINDOW_MS
+  const fingerprint = scanCorpusFingerprint(tasks, dateRange, provider)
+  if (fingerprint !== null) {
+    if (scanDataMemo?.fingerprint === fingerprint) {
+      return restoreScanDataRecent(scanDataMemo.data, recentCutoffMs)
+    }
+    const cached = await readCachedScanData(fingerprint, recentCutoffMs)
+    if (cached) {
+      scanDataMemo = { fingerprint, data: cached }
+      return cached
+    }
+  }
   // Joined in discovery order, not in the order the reads finish: sums, ties in
   // the previews and which settings file wins all follow this order, so a join
   // by completion made two runs over the same files disagree.
@@ -1406,7 +1523,12 @@ async function scanSessions(dateRange?: DateRange, provider?: string): Promise<S
     allOpeners.push(...openers)
   }
 
-  return { toolCalls: allCalls, projectCwds: allCwds, apiCalls: allApiCalls, commandNames: allCommandNames, openers: allOpeners }
+  const data = { toolCalls: allCalls, projectCwds: allCwds, apiCalls: allApiCalls, commandNames: allCommandNames, openers: allOpeners }
+  if (fingerprint !== null) {
+    scanDataMemo = { fingerprint, data }
+    await writeCachedScanData(fingerprint, data)
+  }
+  return data
 }
 
 // ============================================================================

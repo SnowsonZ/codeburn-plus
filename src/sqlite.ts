@@ -308,19 +308,175 @@ function evictSupersededCopies(cacheDir: string, sourceKey: string, keepName: st
   const now = Date.now()
   const superseded: { name: string, mtimeMs: number }[] = []
   for (const name of names) {
-    if (!name.endsWith('.db') || name === keepName) continue
+    const match = FINAL_CACHE_COPY_RE.exec(name)
+    if (!match) continue
     let mtimeMs: number
     try {
       mtimeMs = statSync(join(cacheDir, name)).mtimeMs
     } catch {
       continue
     }
-    if (name.startsWith(`${sourceKey}.`)) superseded.push({ name, mtimeMs })
-    else if (now - mtimeMs > CACHE_ENTRY_MAX_AGE_MS) dropCopy(cacheDir, name)
+    if (match[1] === sourceKey && name !== keepName) superseded.push({ name, mtimeMs })
+    else if (match[1] !== sourceKey && now - mtimeMs > CACHE_ENTRY_MAX_AGE_MS) dropCopy(cacheDir, name)
   }
   superseded.sort((a, b) => b.mtimeMs - a.mtimeMs)
   for (const [index, entry] of superseded.entries()) {
     if (index > 0 || now - entry.mtimeMs > CACHE_ENTRY_MAX_AGE_MS) dropCopy(cacheDir, entry.name)
+  }
+}
+
+// Only files codeburn itself creates in ~/.cache/codeburn/sqlite-ro are ever
+// touched by the cache sweeper: `<sourceKey>.<fingerprint>.db` copies and their
+// `<name>.tmp-<pid>-<random>` in-flight temp files (plus -wal/-shm sidecars).
+// Anything else in the directory is left alone.
+const FINAL_CACHE_COPY_RE = /^([0-9a-f]{32})\.([0-9a-f]{16})\.db$/
+const TEMP_CACHE_COPY_RE = /^[0-9a-f]{32}\.[0-9a-f]{16}\.db\.tmp-\d+-[0-9a-f]+(?:-(?:wal|shm))?$/
+const TEMP_COPY_MAX_AGE_MS = 30 * 60 * 1000
+const DEFAULT_SQLITE_RO_MAX_BYTES = 2 * 1024 * 1024 * 1024
+const READONLY_SWEEP_INTERVAL_MS = 10 * 60 * 1000
+let lastReadonlySweepAt = 0
+
+export type SqliteReadonlySweepStats = {
+  removedTemps: number
+  removedCopies: number
+  removedSidecars: number
+  bytesFreed: number
+  keptCopies: number
+  keptBytes: number
+}
+
+function defaultSqliteReadonlyMaxBytes(): number {
+  const raw = Number(process.env['CODEBURN_SQLITE_RO_MAX_BYTES'])
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SQLITE_RO_MAX_BYTES
+}
+
+/// Remove aged temp copies (including leftovers from a killed process), aged
+/// superseded copies and orphaned sidecars from the read-only SQLite cache.
+/// The newest copy per source is always kept unless it has not been used for a
+/// day; at most one recent predecessor per source is kept as a fallback. An
+/// optional byte budget drops the oldest non-current copies by LRU.
+export function sweepSqliteReadonlyCache(options: {
+  cacheDir?: string
+  now?: number
+  maxAgeMs?: number
+  tempMaxAgeMs?: number
+  maxBytes?: number
+} = {}): SqliteReadonlySweepStats {
+  const cacheDir = options.cacheDir ?? join(getCodeburnCacheDir(), 'sqlite-ro')
+  const now = options.now ?? Date.now()
+  const maxAgeMs = options.maxAgeMs ?? CACHE_ENTRY_MAX_AGE_MS
+  const tempMaxAgeMs = options.tempMaxAgeMs ?? TEMP_COPY_MAX_AGE_MS
+  const maxBytes = options.maxBytes ?? defaultSqliteReadonlyMaxBytes()
+  const stats: SqliteReadonlySweepStats = { removedTemps: 0, removedCopies: 0, removedSidecars: 0, bytesFreed: 0, keptCopies: 0, keptBytes: 0 }
+  let names: string[]
+  try {
+    names = readdirSync(cacheDir)
+  } catch {
+    return stats
+  }
+
+  const remove = (name: string, size: number): void => {
+    try {
+      unlinkSync(join(cacheDir, name))
+      stats.bytesFreed += size
+    } catch {
+      // Already gone or held open by another platform: next sweep retries.
+    }
+  }
+
+  const copies: Array<{ name: string; sourceKey: string; mtimeMs: number; size: number }> = []
+  const sidecars: Array<{ name: string; base: string; mtimeMs: number; size: number }> = []
+  for (const name of names) {
+    let info: ReturnType<typeof statSync>
+    try {
+      info = statSync(join(cacheDir, name))
+    } catch {
+      continue
+    }
+    if (!info.isFile()) continue
+    if (TEMP_CACHE_COPY_RE.test(name)) {
+      if (now - info.mtimeMs > tempMaxAgeMs) {
+        remove(name, info.size)
+        stats.removedTemps++
+      }
+      continue
+    }
+    const match = FINAL_CACHE_COPY_RE.exec(name)
+    if (match) {
+      copies.push({ name, sourceKey: match[1]!, mtimeMs: info.mtimeMs, size: info.size })
+      continue
+    }
+    if (name.endsWith('-wal') || name.endsWith('-shm')) {
+      const base = name.slice(0, -4)
+      if (FINAL_CACHE_COPY_RE.test(base)) {
+        sidecars.push({ name, base, mtimeMs: info.mtimeMs, size: info.size })
+      }
+    }
+  }
+
+  const bySource = new Map<string, typeof copies>()
+  for (const copy of copies) {
+    const list = bySource.get(copy.sourceKey) ?? []
+    list.push(copy)
+    bySource.set(copy.sourceKey, list)
+  }
+  const kept: typeof copies = []
+  const removedNames = new Set<string>()
+  for (const list of bySource.values()) {
+    list.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    if (now - list[0]!.mtimeMs > maxAgeMs) {
+      // The whole source has gone untouched for a day: all copies are stale.
+      for (const copy of list) { remove(copy.name, copy.size); removedNames.add(copy.name); stats.removedCopies++ }
+      continue
+    }
+    for (const [index, copy] of list.entries()) {
+      // Keep the newest copy plus at most one recent fallback; older versions
+      // are not in use by any current reader and are dropped.
+      if (index <= 1 && now - copy.mtimeMs <= maxAgeMs) kept.push(copy)
+      else { remove(copy.name, copy.size); removedNames.add(copy.name); stats.removedCopies++ }
+    }
+  }
+  for (const sidecar of sidecars) {
+    if (removedNames.has(sidecar.base) || !existsSync(join(cacheDir, sidecar.base))) {
+      if (now - sidecar.mtimeMs > tempMaxAgeMs) {
+        remove(sidecar.name, sidecar.size)
+        stats.removedSidecars++
+      }
+    }
+  }
+  // Byte budget: drop the oldest non-newest copy per source first (LRU), never
+  // deleting the current copy of a source while older ones remain.
+  let totalBytes = kept.reduce((sum, copy) => sum + copy.size, 0)
+  if (maxBytes > 0 && totalBytes > maxBytes) {
+    const newestBySource = new Map<string, string>()
+    for (const copy of kept) {
+      const current = newestBySource.get(copy.sourceKey)
+      if (!current || copy.mtimeMs > kept.find(k => k.name === current)!.mtimeMs) newestBySource.set(copy.sourceKey, copy.name)
+    }
+    const candidates = kept.filter(copy => newestBySource.get(copy.sourceKey) !== copy.name)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs)
+    for (const copy of candidates) {
+      if (totalBytes <= maxBytes) break
+      remove(copy.name, copy.size)
+      kept.splice(kept.indexOf(copy), 1)
+      removedNames.add(copy.name)
+      stats.removedCopies++
+      totalBytes -= copy.size
+    }
+  }
+  stats.keptCopies = kept.length
+  stats.keptBytes = kept.reduce((sum, copy) => sum + copy.size, 0)
+  return stats
+}
+
+/// Throttled sweep for startup and periodic use; never throws in hot paths.
+export function maybeSweepSqliteReadonlyCache(now: number = Date.now()): void {
+  if (now - lastReadonlySweepAt < READONLY_SWEEP_INTERVAL_MS) return
+  lastReadonlySweepAt = now
+  try {
+    sweepSqliteReadonlyCache({ now })
+  } catch {
+    // Cache cleanup is best effort; a read failure must not break queries.
   }
 }
 
@@ -338,6 +494,7 @@ function publish(tempPath: string, finalPath: string): void {
 function readOnlyCachePath(sourcePath: string, fingerprint: DatabaseFingerprint): string {
   const cacheDir = join(getCodeburnCacheDir(), 'sqlite-ro')
   mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+  maybeSweepSqliteReadonlyCache()
 
   const sourceKey = sourceKeyOf(sourcePath)
   const name = cacheEntryName(sourceKey, fingerprint)

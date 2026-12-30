@@ -26,6 +26,20 @@ it('narrows OpenCode watch roots to session storage and SQLite databases', async
   expect(roots.some(root => root.endsWith('.db-wal') || root.endsWith('auth.json'))).toBe(false)
 })
 
+it('narrows Hermes watch roots to its live state databases', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codeburn-hermes-watch-roots-'))
+  dirs.push(dir)
+  await mkdir(join(dir, 'profiles', 'work'), { recursive: true })
+  await mkdir(join(dir, 'hermes-agent'), { recursive: true })
+  await writeFile(join(dir, 'state.db'), 'db')
+  await writeFile(join(dir, 'profiles', 'work', 'state.db'), 'db')
+  await writeFile(join(dir, 'hermes-agent', 'huge-checkout.ts'), 'ignored')
+  expect(await narrowProviderWatchRoots('hermes', [dir])).toEqual([
+    join(dir, 'state.db'),
+    join(dir, 'profiles'),
+  ])
+})
+
 it('leaves other providers watch roots unchanged', async () => {
   expect(await narrowProviderWatchRoots('codex', ['/tmp/a', '/tmp/b'])).toEqual(['/tmp/a', '/tmp/b'])
 })

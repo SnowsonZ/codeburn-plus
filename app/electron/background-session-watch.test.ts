@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, utimesSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { isRelevantSessionEvent, readSessionWatchRoots, startSessionRootWatch } from './background-session-watch'
+import { fingerprintSessionWatchRoots, isRelevantSessionEvent, readSessionWatchRoots, startSessionRootWatch } from './background-session-watch'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -52,6 +52,48 @@ describe('background session root watcher', () => {
 
   it('returns an empty root list for a missing or malformed manifest', () => {
     expect(readSessionWatchRoots('/definitely/missing/watch-roots.json')).toEqual([])
+  })
+})
+
+describe('watch-root fingerprint probe', () => {
+  it('detects real appends and file set changes but ignores -shm and empty WAL sidecars', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'codeburn-session-fingerprint-'))
+    dirs.push(dir)
+    const sessions = path.join(dir, 'sessions')
+    const dbDir = path.join(dir, 'db')
+    mkdirSync(path.join(sessions, 'project'), { recursive: true })
+    mkdirSync(dbDir, { recursive: true })
+    const file = path.join(sessions, 'project', 'session.jsonl')
+    const db = path.join(dbDir, 'app.db')
+    writeFileSync(file, '{}\n')
+    writeFileSync(db, 'db')
+    const roots = [sessions, db]
+
+    const first = await fingerprintSessionWatchRoots(roots)
+    expect(first?.files).toBe(2)
+    // Empty -wal and -shm churn from read-only access must not change the hash.
+    writeFileSync(db + '-wal', '')
+    writeFileSync(db + '-shm', 'read-index')
+    expect((await fingerprintSessionWatchRoots(roots))?.fingerprint).toBe(first?.fingerprint)
+
+    appendFileSync(file, '{"turn":1}\n')
+    const appended = await fingerprintSessionWatchRoots(roots)
+    expect(appended?.fingerprint).not.toBe(first?.fingerprint)
+
+    // A non-empty WAL write is a real change.
+    writeFileSync(db + '-wal', 'frames')
+    const wal = await fingerprintSessionWatchRoots(roots)
+    expect(wal?.fingerprint).not.toBe(appended?.fingerprint)
+
+    // New/deleted files and missing roots are reflected.
+    writeFileSync(path.join(sessions, 'project', 'new.jsonl'), '{}\n')
+    const added = await fingerprintSessionWatchRoots(roots)
+    expect(added?.fingerprint).not.toBe(wal?.fingerprint)
+    expect((await fingerprintSessionWatchRoots([...roots, path.join(dir, 'missing')]))?.fingerprint).not.toBe(added?.fingerprint)
+    rmSync(path.join(sessions, 'project', 'new.jsonl'))
+    utimesSync(file, new Date(2000, 0, 1), new Date(2000, 0, 1))
+    const touched = await fingerprintSessionWatchRoots(roots)
+    expect(touched?.fingerprint).not.toBe(added?.fingerprint)
   })
 })
 

@@ -97,6 +97,68 @@ it('does not defer an urgent flush behind a foreground query in another process'
 }, 8000)
 
 
+it('skips the safety full when watch roots are unchanged and escalates on change or unhealthy watcher', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'codeburn-background-safety-'))
+  try {
+    const script = `
+      const Module = require('node:module'), original = Module._load; const calls = []
+      let currentFp = 'fp1', healthy = true
+      const fingerprint = async () => ({ fingerprint: currentFp, files: 1 })
+      Module._load = function(id, parent, main) {
+        if (parent.filename.endsWith('background-work.ts') && id === './background-session-watch') return {
+          readSessionWatchRoots: () => [process.env.TEST_HOME],
+          startSessionRootWatch: () => ({ reload: () => 1, healthy: () => healthy, armed: () => 1, close() {} }),
+          fingerprintSessionWatchRoots: fingerprint,
+        }
+        if (id === './cli' && parent.filename.endsWith('background-work.ts')) return {
+          startHubWhyWorker: () => null,
+          spawnCli: async () => ({}),
+          spawnCliAction: async args => { calls.push(args); return { ok: true, stdout: '{}', stderr: '', code: 0 } },
+        }
+        if (id === './bridge-handlers' && parent.filename.endsWith('background-work.ts')) return { hasConfiguredHubs: () => true }
+        if (id === './quota/antigravity-cli' && parent.filename.endsWith('background-work.ts')) return { fetchAntigravityCliQuota: async () => ({ connection: 'disconnected', details: [] }) }
+        if (id === './quota/zcode' && parent.filename.endsWith('background-work.ts')) return { fetchZcodeQuota: async () => ({ quota: { connection: 'disconnected', details: [] } }) }
+        return original.apply(this, arguments)
+      }
+      const { startBackgroundWork, DEFAULT_FULL_SYNC_MAX_AGE_MS } = require('./electron/background-work.ts')
+      const path = require('node:path')
+      const work = startBackgroundWork({
+        home: process.env.TEST_HOME, widgetAvailable: false, immediateSync: true,
+        syncIntervalMs: 50, watchManifestPath: path.join(process.env.TEST_HOME, 'watch-roots.json'),
+        changeDebounceMs: 10, minFullSyncGapMs: 0, fullSyncMaxAgeMs: 180,
+      })
+      const full = () => calls.filter(a => a[0] === 'hub' && a[1] === 'sync' && !a.includes('--remote-only'))
+      const remote = () => calls.filter(a => a.includes('--remote-only'))
+      let quietFull = -1
+      const started = Date.now()
+      const stage1 = setTimeout(() => {
+        quietFull = full().length
+        currentFp = 'fp2'
+      }, 340)
+      const timer = setInterval(() => {
+        if (quietFull >= 0 && full().length >= 2 && healthy) {
+          healthy = false
+        } else if (!healthy && full().length >= 5) {
+          clearInterval(timer); clearTimeout(stage1); work.stop()
+          process.stdout.write(JSON.stringify({ quietFull, full: full().length, remote: remote().length, defaultMaxAge: DEFAULT_FULL_SYNC_MAX_AGE_MS }))
+          process.exit(0)
+        }
+        if (Date.now() - started > 4000) { clearInterval(timer); clearTimeout(stage1); work.stop(); process.exit(2) }
+      }, 10)
+    `
+    const { stdout } = await run(process.execPath, ['--import', 'tsx', '-e', script], {
+      cwd: process.cwd(), env: { ...process.env, TEST_HOME: home }, timeout: 10000,
+    })
+    const parsed = JSON.parse(stdout) as { quietFull: number; full: number; remote: number; defaultMaxAge: number }
+    expect(parsed.defaultMaxAge).toBe(15 * 60_000)
+    expect(parsed.quietFull).toBe(1)
+    expect(parsed.full).toBeGreaterThanOrEqual(5)
+    expect(parsed.remote).toBeGreaterThanOrEqual(2)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+}, 15000)
+
 it('pushes on local filesystem changes and uses cheap remote-only pulls while quiet', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'codeburn-background-watch-'))
   try {

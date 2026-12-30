@@ -15,6 +15,17 @@ export function hubWatchRootsPath(cacheDir = getCodeburnCacheDir()): string {
  * carry session changes, so watch those instead of the whole tree.
  */
 export async function narrowProviderWatchRoots(providerName: string, roots: readonly string[]): Promise<string[]> {
+  if (providerName === 'hermes') {
+    // Hermes reads profile SQLite databases only; its home also holds a large
+    // application/tool checkout whose files are not session data. Watch the
+    // state database and profiles directory (including paths not yet created,
+    // so a new profile is observed) instead of the whole tree.
+    const out: string[] = []
+    for (const root of roots) {
+      out.push(join(root, 'state.db'), join(root, 'profiles'))
+    }
+    return out
+  }
   if (providerName !== 'opencode') return [...roots]
   const out: string[] = []
   for (const root of roots) {

@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto'
 import { readFileSync, statSync, watch, type FSWatcher } from 'node:fs'
+import { readdir, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 
 /** Provider roots published by `hub sync`; drives event-based background pushes. */
@@ -10,6 +12,98 @@ export function readSessionWatchRoots(manifestPath: string): string[] {
   } catch {
     return []
   }
+}
+
+export type WatchRootFingerprint = { fingerprint: string; files: number }
+
+/**
+ * Cheap change probe for the safety-net full sync: a deterministic hash of
+ * every watched session file's identity (path/dev/ino/size/mtimeMs). Mirrors
+ * the watcher's ignore rules (-shm and empty/missing -wal are not changes), so
+ * a quiet period can skip a full parse/push. Returns null on any read error so
+ * the caller fails safe to a full sync.
+ */
+export async function fingerprintSessionWatchRoots(roots: readonly string[]): Promise<WatchRootFingerprint | null> {
+  const records: string[] = []
+  const visited = new Set<string>()
+  let files = 0
+
+  const recordFile = async (full: string, info: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs?: number }): Promise<void> => {
+    if (path.posix.basename(full.replace(/\\/g, '/')).endsWith('-shm')) return
+    const base = path.basename(full)
+    if (base.endsWith('-wal') && info.size === 0) return
+    records.push(`f\0${full}\0${info.dev}\0${info.ino}\0${info.size}\0${info.mtimeMs}\0${info.ctimeMs ?? ''}`)
+    files++
+  }
+
+  const walk = async (dir: string): Promise<boolean> => {
+    let real: string
+    try {
+      real = await realpath(dir)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true
+      throw error
+    }
+    if (visited.has(real)) return true
+    visited.add(real)
+    const entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      let info: Awaited<ReturnType<typeof stat>>
+      try {
+        info = await stat(full)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT' || code === 'ENOTDIR') continue
+        throw error
+      }
+      if (info.isDirectory()) {
+        if (!await walk(full)) return false
+      } else if (info.isFile()) {
+        await recordFile(full, info)
+      }
+    }
+    return true
+  }
+
+  try {
+    for (const root of roots) {
+      // Matches the watcher: UNC/WSL paths can hang stat/readdir when offline.
+      if (root.startsWith('\\\\') || root.startsWith('//')) continue
+      let info: Awaited<ReturnType<typeof stat>>
+      try {
+        info = await stat(root)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          records.push(`m\0${root}`)
+          continue
+        }
+        return null
+      }
+      if (info.isDirectory()) {
+        if (!await walk(root)) return null
+      } else if (info.isFile()) {
+        await recordFile(root, info)
+        // SQLite file roots also watch their WAL/journal siblings.
+        for (const suffix of ['-wal', '-journal']) {
+          try {
+            const side = await stat(root + suffix)
+            if (side.isFile()) await recordFile(root + suffix, side)
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code
+            if (code !== 'ENOENT' && code !== 'ENOTDIR') return null
+          }
+        }
+      }
+    }
+  } catch {
+    return null
+  }
+  records.sort()
+  const hash = createHash('sha256')
+  for (const record of records) hash.update(record).update('\0')
+  return { fingerprint: hash.digest('hex'), files }
 }
 
 type WatchEntry = {
