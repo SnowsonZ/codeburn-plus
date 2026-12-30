@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
@@ -50,6 +50,8 @@ export type SyncState = {
 export type SyncOnceOptions = {
   force?: boolean
   urgent?: boolean
+  /** Skip local collection and push; pull remote bundles and advance only the pull cursor. */
+  remoteOnly?: boolean
   /** Inclusive local calendar date for an explicit historical session backfill. */
   historyFrom?: string
   antigravityQuota?: unknown
@@ -170,6 +172,81 @@ async function writeSyncState(state: SyncState, filePath = defaultSyncStatePath(
   }
 }
 
+type PushCache = {
+  version: 1
+  deviceId: string
+  sessions: Record<string, string>
+  dailyEntries: Record<string, string>
+  yieldRecords: Record<string, string>
+}
+
+type QuotaSyncCache = {
+  version: 1
+  deviceId: string
+  collectedAt: number
+  quotaSnapshots: QuotaSnapshotRecord[]
+}
+
+const QUOTA_SYNC_CACHE_TTL_MS = 5 * 60_000
+
+function pushCachePath(statePath: string): string {
+  return `${statePath}.push-cache.json`
+}
+
+function quotaSyncCachePath(statePath: string): string {
+  return join(dirname(statePath), 'quota-sync-cache.v1.json')
+}
+
+async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
+  const tmp = `${filePath}.${randomBytes(8).toString('hex')}.tmp`
+  await writeFile(tmp, JSON.stringify(value) + '\n', { mode: 0o600 })
+  await chmod(tmp, 0o600).catch(() => {})
+  try {
+    await rename(tmp, filePath)
+  } catch (err) {
+    await unlink(tmp).catch(() => {})
+    throw err
+  }
+}
+
+async function readPushCache(filePath: string, deviceId: string): Promise<PushCache> {
+  try {
+    const parsed = JSON.parse(await readFile(filePath, 'utf8')) as Partial<PushCache>
+    if (parsed?.version === 1 && parsed.deviceId === deviceId &&
+        parsed.sessions && typeof parsed.sessions === 'object' &&
+        parsed.dailyEntries && typeof parsed.dailyEntries === 'object' &&
+        parsed.yieldRecords && typeof parsed.yieldRecords === 'object') {
+      return parsed as PushCache
+    }
+  } catch { /* absent or corrupt cache: push everything */ }
+  return { version: 1, deviceId, sessions: {}, dailyEntries: {}, yieldRecords: {} }
+}
+
+/** Stable hash for push dedup: volatile server-side bookkeeping stamps are omitted. */
+function pushRecordHash(value: unknown, omit: readonly string[]): string {
+  let stable = value
+  if (value && typeof value === 'object' && !Array.isArray(value) && omit.length > 0) {
+    const clone = { ...(value as Record<string, unknown>) }
+    for (const key of omit) delete clone[key]
+    stable = clone
+  }
+  return createHash('sha256').update(JSON.stringify(stable) ?? 'null').digest('hex')
+}
+
+async function readQuotaSyncCache(filePath: string, deviceId: string, nowMs: number): Promise<QuotaSyncCache | null> {
+  try {
+    const parsed = JSON.parse(await readFile(filePath, 'utf8')) as Partial<QuotaSyncCache>
+    if (parsed?.version !== 1 || parsed.deviceId !== deviceId || !Array.isArray(parsed.quotaSnapshots) ||
+        typeof parsed.collectedAt !== 'number' || !Number.isFinite(parsed.collectedAt)) return null
+    const age = nowMs - parsed.collectedAt
+    if (age < -60_000 || age > QUOTA_SYNC_CACHE_TTL_MS) return null
+    return parsed as QuotaSyncCache
+  } catch {
+    return null
+  }
+}
+
 export async function resolveLocalDeviceRef(config?: CodeburnConfig): Promise<DeviceRef> {
   const cfg = config ?? (await readConfig())
   const identity = await loadOrCreateIdentity(getSharingDir())
@@ -248,6 +325,7 @@ async function collectLocalPushData(
   opts: SyncOnceOptions,
   nowIso: string,
   hasPreviousSync: boolean,
+  statePath: string,
 ): Promise<{
   sessions: SyncedSessionRecord[]
   dailyEntries: DailyEntry[]
@@ -439,14 +517,34 @@ async function collectLocalPushData(
     }
   }
 
-  // Collect Quota snapshots from official collectQuota when not explicitly provided
+  // Collect Quota snapshots from official collectQuota when not explicitly provided.
+  // Live quota reads hit the network, Keychain and external CLIs; a five-minute
+  // disk projection keeps ordinary syncs off those paths while the replacement
+  // set pushed to the Hub stays complete. Injected/test collectors bypass it.
   if (!opts.skipLocalScan && !opts.urgent && !opts.historyFrom && opts.includeQuota !== false && quotaSnapshots === undefined && !opts.signal?.aborted) {
-    const quotaTimeoutMs = Math.min(opts.timeoutMs ?? 8000, 3000)
-    const quotaCollector = opts.collectQuotaFn ?? ((qOpts: { timeoutMs: number }) => collectQuota(qOpts))
-    const report = await quotaCollector({ timeoutMs: quotaTimeoutMs }).catch(() => null)
-    if (report) {
-      const converted = quotaReportToSnapshots(report, device, nowIso, accountByProvider)
-      if (converted.length > 0) quotaSnapshots = converted
+    const cacheable = opts.collectQuotaFn === undefined
+    const quotaCacheFile = quotaSyncCachePath(statePath)
+    const cached = cacheable && !opts.force
+      ? await readQuotaSyncCache(quotaCacheFile, device.id, Date.now())
+      : null
+    if (cached) {
+      if (cached.quotaSnapshots.length > 0) quotaSnapshots = cached.quotaSnapshots
+    } else {
+      const quotaTimeoutMs = Math.min(opts.timeoutMs ?? 8000, 3000)
+      const quotaCollector = opts.collectQuotaFn ?? ((qOpts: { timeoutMs: number }) => collectQuota(qOpts))
+      const report = await quotaCollector({ timeoutMs: quotaTimeoutMs }).catch(() => null)
+      if (report) {
+        const converted = quotaReportToSnapshots(report, device, nowIso, accountByProvider)
+        if (converted.length > 0) quotaSnapshots = converted
+        if (cacheable) {
+          await writeJsonAtomic(quotaCacheFile, {
+            version: 1,
+            deviceId: device.id,
+            collectedAt: Date.now(),
+            quotaSnapshots: converted,
+          } satisfies QuotaSyncCache).catch(() => {})
+        }
+      }
     }
   }
 
@@ -568,6 +666,20 @@ export async function syncOnce(opts: SyncOnceOptions = {}): Promise<SyncOnceResu
   const timeoutMs = opts.timeoutMs ?? (opts.historyFrom || opts.force ? 45_000 : 8_000)
   const nowIso = new Date().toISOString()
 
+  const remoteOnly = opts.remoteOnly === true
+  const pushCacheFile = pushCachePath(statePath)
+  const mergeHashes = <T>(
+    prior: Record<string, string>,
+    rows: readonly T[] | undefined,
+    keyOf: (row: T) => string,
+    hashOf: (row: T) => string,
+  ): Record<string, string> => {
+    const next = { ...prior }
+    for (const row of rows ?? []) next[keyOf(row)] = hashOf(row)
+    const keys = Object.keys(next)
+    if (keys.length > 5000) for (const key of keys.slice(0, keys.length - 5000)) delete next[key]
+    return next
+  }
   let lastError = 'no_reachable_hub'
   for (const hub of hubs) {
     if (opts.signal?.aborted) {
@@ -583,83 +695,114 @@ export async function syncOnce(opts: SyncOnceOptions = {}): Promise<SyncOnceResu
     const baseUrl = hub.url.replace(/\/+$/, '')
     let supportsMerge = false
     let capabilityKnown = false
-    const capabilityAbort = new AbortController()
-    const capabilityTimer = setTimeout(() => capabilityAbort.abort(), Math.min(timeoutMs, 500))
-    try {
-      const response = await fetch(`${baseUrl}/api/v1/sync/capabilities`, {
-        headers: { Authorization: `Bearer ${token.syncToken}` },
-        signal: opts.signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([capabilityAbort.signal, opts.signal]) : capabilityAbort.signal, redirect: 'error',
-      })
-      if (response.status === 404 || response.status === 405) capabilityKnown = true
-      if (response.ok) {
-        const capability = await response.json() as { dailyHermesMerge?: unknown; callAccounts?: unknown }
-        supportsMerge = capability.dailyHermesMerge === true && capability.callAccounts === true
-        capabilityKnown = true
-      }
-    } catch { /* Older or unreachable Hubs use the conservative path. */ } finally { clearTimeout(capabilityTimer) }
+    if (!remoteOnly) {
+      const capabilityAbort = new AbortController()
+      const capabilityTimer = setTimeout(() => capabilityAbort.abort(), Math.min(timeoutMs, 500))
+      try {
+        const response = await fetch(`${baseUrl}/api/v1/sync/capabilities`, {
+          headers: { Authorization: `Bearer ${token.syncToken}` },
+          signal: opts.signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([capabilityAbort.signal, opts.signal]) : capabilityAbort.signal, redirect: 'error',
+        })
+        if (response.status === 404 || response.status === 405) capabilityKnown = true
+        if (response.ok) {
+          const capability = await response.json() as { dailyHermesMerge?: unknown; callAccounts?: unknown }
+          supportsMerge = capability.dailyHermesMerge === true && capability.callAccounts === true
+          capabilityKnown = true
+        }
+      } catch { /* Older or unreachable Hubs use the conservative path. */ } finally { clearTimeout(capabilityTimer) }
+    }
     const sinceCursor = opts.force || opts.historyFrom ? undefined : hubCursors[hub.id]
 
-    let localData: Awaited<ReturnType<typeof collectLocalPushData>>
-    try {
-      const scanOpts = opts.historyFrom ? { ...opts, urgent: false, dailyEntries: undefined, yieldRecords: undefined, optimizeFindings: undefined, quotaSnapshots: undefined, antigravityQuota: undefined, zcodeQuota: undefined, includeQuota: false } : opts
-      localData = await collectLocalPushData(hubDevice, config, sinceCursor, scanOpts, nowIso, !!hubCursors[hub.id])
-    } catch (err) {
-      const message = redactSensitiveText(err instanceof Error ? err.message : String(err), 200)
-      if (!opts.historyFrom) await writeSyncState({ ...state, lastSyncError: message }, statePath).catch(() => {})
-      return { ok: false, pushedSessions: 0, pulledBundles: 0, error: message }
-    }
+    let localData: Awaited<ReturnType<typeof collectLocalPushData>> | null = null
+    let priorPushCache: PushCache | null = null
+    let sessionsToPush: SyncedSessionRecord[] = []
+    let dailyToPush: DailyEntry[] = []
+    let yieldToPush: YieldSessionRecord[] | undefined
+    if (!remoteOnly) {
+      try {
+        const scanOpts = opts.historyFrom ? { ...opts, urgent: false, dailyEntries: undefined, yieldRecords: undefined, optimizeFindings: undefined, quotaSnapshots: undefined, antigravityQuota: undefined, zcodeQuota: undefined, includeQuota: false } : opts
+        localData = await collectLocalPushData(hubDevice, config, sinceCursor, scanOpts, nowIso, !!hubCursors[hub.id], statePath)
+      } catch (err) {
+        const message = redactSensitiveText(err instanceof Error ? err.message : String(err), 200)
+        if (!opts.historyFrom) await writeSyncState({ ...state, lastSyncError: message }, statePath).catch(() => {})
+        return { ok: false, pushedSessions: 0, pulledBundles: 0, error: message }
+      }
 
-    const pushBody: SyncPushRequest = sanitizeSyncPushRequest({
-      device: hubDevice,
-      cursor: nowIso,
-      ...(opts.callbackUrl ? { callbackUrl: opts.callbackUrl } : {}),
-      sessions: localData.sessions,
-      dailyEntries: (supportsMerge ? localData.dailyEntries : localData.dailyEntries.filter(day => localData.legacyDailyDates?.has(day.date) ?? !Object.hasOwn(day.providers, 'hermes'))).filter(day => !opts.historyFrom || (day.date >= opts.historyFrom && day.date <= nowIso.slice(0, 10))),
-      ...(localData.yieldRecords ? { yieldRecords: localData.yieldRecords } : {}),
-      ...(localData.optimizeFindings ? { optimizeFindings: localData.optimizeFindings } : {}),
-      ...(localData.quotaSnapshots ? { quotaSnapshots: localData.quotaSnapshots } : {}),
-      ...(!opts.historyFrom ? { accounts: localData.accounts } : {}),
-    }, hubDevice.id)
+      const data = localData
+      priorPushCache = opts.historyFrom ? null : await readPushCache(pushCacheFile, hubDevice.id)
+      const usePushCache = !opts.force && !opts.historyFrom && priorPushCache !== null
+      const sessionKey = (s: SyncedSessionRecord): string => `${inferSessionProvider(s)}\0${s.sessionId}`
+      const sessionHash = (s: SyncedSessionRecord): string => pushRecordHash(s, ['updatedAt'])
+      sessionsToPush = usePushCache
+        ? data.sessions.filter(s => priorPushCache!.sessions[sessionKey(s)] !== sessionHash(s))
+        : data.sessions
+      const eligibleDaily = (supportsMerge ? data.dailyEntries : data.dailyEntries.filter(day => data.legacyDailyDates?.has(day.date) ?? !Object.hasOwn(day.providers, 'hermes')))
+        .filter(day => !opts.historyFrom || (day.date >= opts.historyFrom && day.date <= nowIso.slice(0, 10)))
+      dailyToPush = usePushCache && supportsMerge
+        ? eligibleDaily.filter(day => priorPushCache!.dailyEntries[day.date] !== pushRecordHash(day, []))
+        : eligibleDaily
+      yieldToPush = data.yieldRecords
+      if (usePushCache && yieldToPush) {
+        yieldToPush = yieldToPush.filter(row => priorPushCache!.yieldRecords[`${row.provider}\0${row.sessionId}`] !== pushRecordHash(row, ['updatedAt']))
+      }
 
-    let pushBatches: string[]
-    try {
-      pushBatches = encodePushBatches(pushBody)
-    } catch (err) {
-      const error = redactSensitiveText(err instanceof Error ? err.message : String(err), 200)
-      if (!opts.historyFrom) await writeSyncState({ ...state, lastSyncError: error }, statePath).catch(() => {})
-      return { ok: false, pushedSessions: 0, pulledBundles: 0, error }
-    }
+      const pushBody: SyncPushRequest = sanitizeSyncPushRequest({
+        device: hubDevice,
+        cursor: nowIso,
+        ...(opts.callbackUrl ? { callbackUrl: opts.callbackUrl } : {}),
+        sessions: sessionsToPush,
+        dailyEntries: dailyToPush,
+        ...(yieldToPush ? { yieldRecords: yieldToPush } : {}),
+        ...(data.optimizeFindings ? { optimizeFindings: data.optimizeFindings } : {}),
+        ...(data.quotaSnapshots ? { quotaSnapshots: data.quotaSnapshots } : {}),
+        ...(!opts.historyFrom ? { accounts: data.accounts } : {}),
+      }, hubDevice.id)
 
-    try {
-      // 1. Push local incremental changes
-      let pushFailed = false
-      for (const batch of pushBatches) {
-        const pushRes = await fetch(`${baseUrl}/api/v1/sync/push`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token.syncToken}`,
-          },
-          body: batch,
-          signal: combineSignals(timeoutMs, opts.signal),
-          redirect: 'error',
-        })
-        if (!pushRes.ok) {
-          lastError = `push_failed_${pushRes.status}`
-          pushFailed = true
-          break
-        }
-        if (pushBatches.length > 1) {
-          const result = await pushRes.json() as { batchCursorVersion?: number }
-          if (result.batchCursorVersion !== 1) {
-            lastError = 'hub_batch_sync_upgrade_required'
+      let pushBatches: string[]
+      try {
+        pushBatches = encodePushBatches(pushBody)
+      } catch (err) {
+        const error = redactSensitiveText(err instanceof Error ? err.message : String(err), 200)
+        if (!opts.historyFrom) await writeSyncState({ ...state, lastSyncError: error }, statePath).catch(() => {})
+        return { ok: false, pushedSessions: 0, pulledBundles: 0, error }
+      }
+
+      try {
+        // 1. Push local incremental changes
+        let pushFailed = false
+        for (const batch of pushBatches) {
+          const pushRes = await fetch(`${baseUrl}/api/v1/sync/push`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token.syncToken}`,
+            },
+            body: batch,
+            signal: combineSignals(timeoutMs, opts.signal),
+            redirect: 'error',
+          })
+          if (!pushRes.ok) {
+            lastError = `push_failed_${pushRes.status}`
             pushFailed = true
             break
           }
+          if (pushBatches.length > 1) {
+            const result = await pushRes.json() as { batchCursorVersion?: number }
+            if (result.batchCursorVersion !== 1) {
+              lastError = 'hub_batch_sync_upgrade_required'
+              pushFailed = true
+              break
+            }
+          }
         }
+        if (pushFailed) continue
+      } catch (err) {
+        lastError = redactSensitiveText(err instanceof Error ? err.message : String(err), 200)
+        continue
       }
-      if (pushFailed) continue
+    }
 
+    try {
       // 2. Pull remote device bundles
       const meta = await store.readDevicesMeta()
       const pullUrl = new URL(`${baseUrl}/api/v1/sync/pull`)
@@ -692,24 +835,49 @@ export async function syncOnce(opts: SyncOnceOptions = {}): Promise<SyncOnceResu
         } catch { /* reject invalid IDs from remote */ }
       }
 
-      const nextState: SyncState = {
-        version: 1,
-        pushCursor: opts.urgent ? state.pushCursor : nowIso,
-        lastSyncAt: nowIso,
-        lastHubId: hub.id,
-        hubCursors: opts.urgent ? hubCursors : { ...hubCursors, [hub.id]: nowIso },
-        hubCapabilities: opts.urgent || !capabilityKnown ? state.hubCapabilities : { ...state.hubCapabilities, [hub.id]: supportsMerge },
+      let nextState: SyncState
+      if (remoteOnly) {
+        const preservedHubCursors = state.hubCursors ?? (state.lastHubId && state.pushCursor ? { [state.lastHubId]: state.pushCursor } : undefined)
+        nextState = {
+          version: 1,
+          ...(state.pushCursor ? { pushCursor: state.pushCursor } : {}),
+          lastSyncAt: nowIso,
+          lastHubId: hub.id,
+          ...(preservedHubCursors ? { hubCursors: preservedHubCursors } : {}),
+          ...(state.hubCapabilities ? { hubCapabilities: state.hubCapabilities } : {}),
+        }
+      } else {
+        nextState = {
+          version: 1,
+          pushCursor: opts.urgent ? state.pushCursor : nowIso,
+          lastSyncAt: nowIso,
+          lastHubId: hub.id,
+          hubCursors: opts.urgent ? hubCursors : { ...hubCursors, [hub.id]: nowIso },
+          hubCapabilities: opts.urgent || !capabilityKnown ? state.hubCapabilities : { ...state.hubCapabilities, [hub.id]: supportsMerge },
+        }
       }
       if (!opts.historyFrom) await writeSyncState(nextState, statePath).catch(() => {})
+
+      if (!remoteOnly && localData && !opts.historyFrom) {
+        const prior = priorPushCache ?? { version: 1 as const, deviceId: hubDevice.id, sessions: {}, dailyEntries: {}, yieldRecords: {} }
+        const nextCache: PushCache = {
+          version: 1,
+          deviceId: hubDevice.id,
+          sessions: mergeHashes(prior.sessions, localData.sessions, s => `${inferSessionProvider(s)}\0${s.sessionId}`, s => pushRecordHash(s, ['updatedAt'])),
+          dailyEntries: mergeHashes(prior.dailyEntries, localData.dailyEntries, d => d.date, d => pushRecordHash(d, [])),
+          yieldRecords: mergeHashes(prior.yieldRecords, localData.yieldRecords, r => `${r.provider}\0${r.sessionId}`, r => pushRecordHash(r, ['updatedAt'])),
+        }
+        await writeJsonAtomic(pushCacheFile, nextCache).catch(() => {})
+      }
 
       return {
         ok: true,
         hubId: hub.id,
         hubUrl: baseUrl,
-        pushedSessions: localData.sessions.length,
-        pushedYield: localData.yieldRecords?.length ?? 0,
-        pushedOptimize: localData.optimizeFindings?.length ?? 0,
-        pushedQuota: localData.quotaSnapshots?.length ?? 0,
+        pushedSessions: remoteOnly ? 0 : sessionsToPush.length,
+        pushedYield: remoteOnly ? 0 : (yieldToPush?.length ?? 0),
+        pushedOptimize: remoteOnly ? 0 : (localData?.optimizeFindings?.length ?? 0),
+        pushedQuota: remoteOnly ? 0 : (localData?.quotaSnapshots?.length ?? 0),
         pulledBundles: pullData.bundles?.length ?? 0,
         cursor: nowIso,
       }

@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { userInfo } from 'node:os'
 import { PassThrough } from 'node:stream'
@@ -230,5 +233,32 @@ describe('desktop Antigravity quota command', () => {
     expect(await cli(parent.signal)).toBeNull()
     expect(mockSpawn).toHaveBeenCalledTimes(2)
     expect(kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+  })
+})
+
+
+describe('Antigravity CLI help probe cache', () => {
+  it('reuses the --help capability probe for an unchanged installed binary', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'codeburn-agy-help-cache-'))
+    const file = join(dir, 'agy')
+    writeFileSync(file, '#!/bin/sh\nexit 0\n')
+    try {
+      const argsSeen: string[][] = []
+      const run = vi.fn(async (_path: string, args: string[]) => {
+        argsSeen.push(args)
+        return args[0] === '--help' ? help : stdout
+      })
+      const cli = createAntigravityCliReader({ executable: async () => file, run })
+      expect((await fetchAntigravityCliQuota(active(), false, cli)).connection).toBe('connected')
+      expect(argsSeen).toEqual([['--help'], hardenedArgs])
+      expect((await fetchAntigravityCliQuota(active(), false, cli)).connection).toBe('connected')
+      expect(argsSeen).toEqual([['--help'], hardenedArgs, hardenedArgs])
+      // A replaced binary identity is re-probed.
+      writeFileSync(file, '#!/bin/sh\nexit 0\n# changed\n')
+      expect((await fetchAntigravityCliQuota(active(), false, cli)).connection).toBe('connected')
+      expect(argsSeen).toEqual([['--help'], hardenedArgs, hardenedArgs, ['--help'], hardenedArgs])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

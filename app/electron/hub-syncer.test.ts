@@ -9,21 +9,20 @@ describe('startHubSyncer (Electron power & quit hooks)', () => {
     vi.useRealTimers()
   })
 
-  it('uses system activity in the owner and returns to the idle cadence', async () => {
+  it('runs on the fixed two-minute cadence without 25-second activity polling', async () => {
     vi.useFakeTimers()
-    let idle = 300
+    let idle = 0
     const power = Object.assign(new EventEmitter(), { getSystemIdleTime: () => idle }) as unknown as HubSyncerPowerMonitor
     const runSync = vi.fn(async () => {})
     const syncer = startHubSyncer({ powerMonitor: power, runSync })
-    await vi.advanceTimersByTimeAsync(100_000)
-    expect(runSync).not.toHaveBeenCalled()
-    idle = 0
     await vi.advanceTimersByTimeAsync(25_000)
+    expect(runSync).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(95_000)
     expect(runSync).toHaveBeenCalledTimes(1)
     idle = 300
-    await vi.advanceTimersByTimeAsync(100_000)
+    await vi.advanceTimersByTimeAsync(119_999)
     expect(runSync).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(25_000)
+    await vi.advanceTimersByTimeAsync(1)
     expect(runSync).toHaveBeenCalledTimes(2)
     syncer.stop()
   })
@@ -175,7 +174,7 @@ describe('Hub quota sampler', () => {
     let resolveRead!: (value: string | null) => void
     let signal!: AbortSignal
     const read = vi.fn((s: AbortSignal) => { signal = s; return new Promise<string | null>(resolve => { resolveRead = resolve }) })
-    const sampler = createHubQuotaSampler(read)
+    const sampler = createHubQuotaSampler(read, () => true, { minIntervalMs: 0, failureRetryMs: 0 })
     sampler.refresh()
     sampler.refresh()
     expect(read).toHaveBeenCalledTimes(1)
@@ -191,5 +190,49 @@ describe('Hub quota sampler', () => {
     resolveRead('late')
     await Promise.resolve()
     expect(sampler.latest()).toBe('healthy')
+  })
+
+  it('gates quota reads by TTL and backs off failures while retaining the last healthy sample', async () => {
+    let clock = 1_000
+    let attempts = 0
+    const read = vi.fn(async () => {
+      attempts++
+      if (attempts === 1) return 'first'
+      if (attempts === 2) return null
+      return 'third'
+    })
+    const sampler = createHubQuotaSampler(read, () => true, {
+      minIntervalMs: 1_000, failureRetryMs: 500, now: () => clock,
+    })
+    expect(await sampler.ensure()).toBe('first')
+    expect(read).toHaveBeenCalledTimes(1)
+    clock = 1_500
+    expect(await sampler.ensure()).toBe('first')
+    expect(read).toHaveBeenCalledTimes(1)
+    clock = 2_000
+    expect(await sampler.ensure()).toBe('first')
+    expect(read).toHaveBeenCalledTimes(2)
+    clock = 2_300
+    expect(await sampler.ensure()).toBe('first')
+    expect(read).toHaveBeenCalledTimes(2)
+    clock = 2_500
+    expect(await sampler.ensure()).toBe('third')
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(sampler.latest()).toBe('third')
+    sampler.stop()
+  })
+
+  it('joins concurrent ensure calls into one backend read', async () => {
+    let finish!: (value: string) => void
+    const read = vi.fn(() => new Promise<string>(resolve => { finish = resolve }))
+    const sampler = createHubQuotaSampler(read)
+    const a = sampler.ensure()
+    const b = sampler.ensure()
+    expect(read).toHaveBeenCalledTimes(1)
+    finish('shared')
+    expect(await a).toBe('shared')
+    expect(await b).toBe('shared')
+    expect(sampler.latest()).toBe('shared')
+    sampler.stop()
   })
 })

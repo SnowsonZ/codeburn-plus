@@ -16,6 +16,7 @@ import { projectHarnessSessions } from '../src/harness-accounts.js'
 import type { ProjectSummary } from '../src/types.js'
 import * as hermesAccountDays from '../src/hermes-account-days.js'
 import * as parser from '../src/parser.js'
+import * as quotaModule from '../src/quota/index.js'
 import * as accountResolver from '../src/account-resolver.js'
 
 const tempDirs: string[] = []
@@ -945,4 +946,209 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
     expect(res.ok).toBe(false)
     expect(res.error).toBe('sync_aborted')
   })
+
+  it('skips unchanged local records on repeated incremental pushes and re-pushes changed ones', async () => {
+    const dir = await makeTempDir()
+    const server = new HubServer({ port: 0, host: '127.0.0.1', dataDir: join(dir, 'hub') })
+    servers.push(server)
+    const { url } = await server.start()
+    const registered = await fetch(`${url}/api/v1/devices/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${server.getPairingKey()}` },
+      body: JSON.stringify({ id: 'source', name: 'source', fingerprint: 'fixture' }),
+    }).then(r => r.json() as Promise<{ syncToken: string }>)
+    const session = makeSession('sess-dedupe', 'source', 'source', '2026-04-10T08:00:00.000Z')
+    const day = {
+      date: '2026-04-10', cost: 1, savingsUSD: 0, calls: 1, sessions: 1, inputTokens: 10, outputTokens: 2,
+      cacheReadTokens: 0, cacheWriteTokens: 0, editTurns: 0, oneShotTurns: 0, models: {}, categories: {},
+      providers: { codex: { cost: 1, calls: 1 } },
+    }
+    const options = {
+      config: { hubs: [{ id: 'hub', name: 'Hub', url }] },
+      authStore: { version: 1 as const, tokens: { hub: { hubId: 'hub', url, deviceId: 'source', syncToken: registered.syncToken, updatedAt: '' } } },
+      device: { id: 'source', name: 'source' },
+      statePath: join(dir, 'state.json'),
+      mirrorStore: new MirrorStore(join(dir, 'mirror')),
+      sessions: [session], dailyEntries: [day], yieldRecords: [], optimizeFindings: [], quotaSnapshots: [], skipLocalScan: true,
+    }
+    const pushes: Array<Record<string, unknown>> = []
+    const realFetch = globalThis.fetch
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      if (String(input).endsWith('/api/v1/sync/push') && typeof init?.body === 'string') {
+        pushes.push(JSON.parse(init.body) as Record<string, unknown>)
+      }
+      return realFetch(input, init)
+    })
+    try {
+      const first = await syncOnce(options)
+      expect(first.ok).toBe(true)
+      expect(first.pushedSessions).toBe(1)
+      expect(first.pushedYield).toBe(0)
+      expect(pushes[0]!.sessions).toHaveLength(1)
+      expect(pushes[0]!.dailyEntries).toHaveLength(1)
+
+      // Only the volatile updatedAt stamp changed: no records need re-upload.
+      const second = await syncOnce({ ...options, sessions: [{ ...session, updatedAt: '2026-04-11T00:00:00.000Z' }] })
+      expect(second.ok).toBe(true)
+      expect(second.pushedSessions).toBe(0)
+      expect(second.pushedYield).toBe(0)
+      expect(pushes[1]!.sessions).toEqual([])
+      expect(pushes[1]!.dailyEntries).toEqual([])
+      expect(pushes[1]!.yieldRecords).toEqual([])
+
+      const changed = { ...session, totalCostUSD: 0.25, updatedAt: '2026-04-12T00:00:00.000Z' }
+      const third = await syncOnce({ ...options, sessions: [changed], dailyEntries: [{ ...day, cost: 2 }] })
+      expect(third.ok).toBe(true)
+      expect(third.pushedSessions).toBe(1)
+      expect(pushes[2]!.sessions).toHaveLength(1)
+      expect(pushes[2]!.dailyEntries).toHaveLength(1)
+      const synced = await server.store.readSessions(['source'])
+      expect(synced).toHaveLength(1)
+      expect(synced[0]!.totalCostUSD).toBeCloseTo(0.25, 6)
+
+      const forced = await syncOnce({ ...options, sessions: [changed], dailyEntries: [{ ...day, cost: 2 }], force: true })
+      expect(forced.ok).toBe(true)
+      expect(forced.pushedSessions).toBe(1)
+      expect(pushes[3]!.sessions).toHaveLength(1)
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('remote-only pulls bundles without scanning, pushing, or advancing the local push cursor', async () => {
+    const dir = await makeTempDir()
+    const server = new HubServer({ port: 0, host: '127.0.0.1', dataDir: join(dir, 'hub') })
+    servers.push(server)
+    const { url } = await server.start()
+    const pairingKey = server.getPairingKey()
+    const register = async (id: string) => fetch(`${url}/api/v1/devices/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${pairingKey}` },
+      body: JSON.stringify({ id, name: id, fingerprint: id }),
+    }).then(r => r.json() as Promise<{ syncToken: string }>)
+    const peer = await register('peer')
+    const source = await register('source')
+    const peerStore = new MirrorStore(join(dir, 'peer-mirror'))
+    const pushed = await syncOnce({
+      config: { hubs: [{ id: 'hub', name: 'Hub', url }] },
+      authStore: { version: 1 as const, tokens: { hub: { hubId: 'hub', url, deviceId: 'peer', syncToken: peer.syncToken, updatedAt: '' } } },
+      device: { id: 'peer', name: 'peer' },
+      statePath: join(dir, 'peer-state.json'), mirrorStore: peerStore,
+      sessions: [makeSession('peer-sess', 'peer', 'peer', '2026-04-10T08:00:00.000Z')],
+      dailyEntries: [], yieldRecords: [], optimizeFindings: [], quotaSnapshots: [], skipLocalScan: true,
+    })
+    expect(pushed.ok).toBe(true)
+
+    const oldCursor = '2026-04-10T00:00:00.000Z'
+    const statePath = join(dir, 'source-state.json')
+    await writeFile(statePath, JSON.stringify({
+      version: 1, pushCursor: oldCursor, lastSyncAt: oldCursor, lastHubId: 'hub',
+      hubCursors: { hub: oldCursor }, hubCapabilities: { hub: true },
+    }))
+    const sourceStore = new MirrorStore(join(dir, 'source-mirror'))
+    const parseSpy = vi.spyOn(parser, 'parseAllSessions')
+    const urls: string[] = []
+    const realFetch = globalThis.fetch
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      urls.push(String(input))
+      return realFetch(input, init)
+    })
+    try {
+      const result = await syncOnce({
+        config: { hubs: [{ id: 'hub', name: 'Hub', url }] },
+        authStore: { version: 1 as const, tokens: { hub: { hubId: 'hub', url, deviceId: 'source', syncToken: source.syncToken, updatedAt: '' } } },
+        device: { id: 'source', name: 'source' },
+        statePath, mirrorStore: sourceStore, remoteOnly: true,
+      })
+      expect(result.ok).toBe(true)
+      expect(result.pushedSessions).toBe(0)
+      expect(result.pushedYield).toBe(0)
+      expect(result.pushedQuota).toBe(0)
+      expect(result.pulledBundles).toBe(1)
+      expect(parseSpy).not.toHaveBeenCalled()
+      expect(urls.some(u => u.includes('/sync/push'))).toBe(false)
+      expect(urls.some(u => u.includes('/sync/capabilities'))).toBe(false)
+      expect(urls.some(u => u.includes('/sync/pull'))).toBe(true)
+      const state = JSON.parse(await readFile(statePath, 'utf8')) as { pushCursor: string; hubCursors: Record<string, string>; lastSyncAt: string }
+      expect(state.pushCursor).toBe(oldCursor)
+      expect(state.hubCursors.hub).toBe(oldCursor)
+      expect(state.lastSyncAt).not.toBe(oldCursor)
+      const mirrored = await sourceStore.readSessions(['peer'], undefined)
+      expect(mirrored.map(s => s.sessionId)).toEqual(['peer-sess'])
+    } finally {
+      fetchSpy.mockRestore(); parseSpy.mockRestore()
+    }
+  })
+
+  it('reuses a fresh disk quota projection and refreshes it after expiry', async () => {
+    const dir = await makeTempDir()
+    const server = new HubServer({ port: 0, host: '127.0.0.1', dataDir: join(dir, 'hub') })
+    servers.push(server)
+    const { url } = await server.start()
+    const registered = await fetch(`${url}/api/v1/devices/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${server.getPairingKey()}` },
+      body: JSON.stringify({ id: 'source', name: 'source', fingerprint: 'fixture' }),
+    }).then(r => r.json() as Promise<{ syncToken: string }>)
+    const nowIso = new Date().toISOString()
+    const snapshot: QuotaSnapshotRecord = {
+      provider: 'codex', accountId: 'codex-work', accountLabel: 'Cached Codex',
+      deviceId: 'source', deviceName: 'source', connection: 'connected',
+      primary: { label: '5h', percent: 0.35, resetsAt: null },
+      details: [{ label: '5h', percent: 0.35, resetsAt: null }],
+      planLabel: 'Pro', updatedAt: nowIso,
+    }
+    const cachePath = join(dir, 'quota-sync-cache.v1.json')
+    await writeFile(cachePath, JSON.stringify({ version: 1, deviceId: 'source', collectedAt: Date.now(), quotaSnapshots: [snapshot] }))
+    const options = {
+      config: { hubs: [{ id: 'hub', name: 'Hub', url }] },
+      authStore: { version: 1 as const, tokens: { hub: { hubId: 'hub', url, deviceId: 'source', syncToken: registered.syncToken, updatedAt: '' } } },
+      device: { id: 'source', name: 'source' },
+      statePath: join(dir, 'state.json'),
+      mirrorStore: new MirrorStore(join(dir, 'mirror')),
+      sessions: [], dailyEntries: [], yieldRecords: [], optimizeFindings: [],
+    }
+    const collectSpy = vi.spyOn(quotaModule, 'collectQuota').mockResolvedValue({
+      providers: [{ id: 'codex', name: 'Codex', available: true, accountId: 'codex-work', windows: [{ label: '5h', usedPct: 50 }] }],
+    })
+    try {
+      const first = await syncOnce(options)
+      expect(first.ok).toBe(true)
+      expect(first.pushedQuota).toBe(1)
+      expect(collectSpy).not.toHaveBeenCalled()
+      expect((await server.store.readQuotaSnapshots(['source'])).find(q => q.provider === 'codex')).toMatchObject({
+        accountLabel: 'Cached Codex', details: [{ label: '5h', percent: 0.35 }],
+      })
+
+      // Expired projection falls back to a live collection and refreshes the cache.
+      await writeFile(cachePath, JSON.stringify({ version: 1, deviceId: 'source', collectedAt: Date.now() - 6 * 60_000, quotaSnapshots: [{ ...snapshot, accountLabel: 'Expired Codex' }] }))
+      const second = await syncOnce(options)
+      expect(second.ok).toBe(true)
+      expect(second.pushedQuota).toBe(1)
+      expect(collectSpy).toHaveBeenCalledTimes(1)
+      expect((await server.store.readQuotaSnapshots(['source'])).find(q => q.provider === 'codex')).toMatchObject({
+        details: [{ label: '5h', percent: 0.5 }],
+      })
+
+      const third = await syncOnce(options)
+      expect(third.ok).toBe(true)
+      expect(collectSpy).toHaveBeenCalledTimes(1)
+      expect(third.pushedQuota).toBe(1)
+
+      // A corrupt projection falls back to live collection.
+      await writeFile(cachePath, 'not-json')
+      collectSpy.mockClear()
+      const fourth = await syncOnce(options)
+      expect(fourth.ok).toBe(true)
+      expect(collectSpy).toHaveBeenCalledTimes(1)
+      expect(fourth.pushedQuota).toBe(1)
+
+      // An empty cached projection must not send a replacement that clears quotas.
+      await writeFile(cachePath, JSON.stringify({ version: 1, deviceId: 'source', collectedAt: Date.now(), quotaSnapshots: [] }))
+      const fifth = await syncOnce(options)
+      expect(fifth.ok).toBe(true)
+      expect(fifth.pushedQuota).toBe(0)
+      expect((await server.store.readQuotaSnapshots(['source'])).find(q => q.provider === 'codex')).toBeDefined()
+    } finally {
+      collectSpy.mockRestore()
+    }
+  })
+
 })

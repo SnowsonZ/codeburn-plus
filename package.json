@@ -29,6 +29,7 @@
     "perf:fixture": "node scripts/perf/gen-fixture.mjs",
     "perf:metric": "node scripts/perf/run-metric.mjs",
     "perf:all": "node scripts/perf/run-metric.mjs --metric all",
+    "perf:hub-sync": "node scripts/perf/hub-sync-bench.mjs",
     "prepublishOnly": "npm run build"
   },
   "keywords": [

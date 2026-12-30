@@ -29,6 +29,8 @@ export type HubSyncerHandle = {
 }
 
 const DEFAULT_INTERVAL_MS = 2 * 60 * 1000
+const DEFAULT_QUOTA_REFRESH_MS = 5 * 60 * 1000
+const DEFAULT_QUOTA_FAILURE_RETRY_MS = 2 * 60 * 1000
 const DEFAULT_SYNC_TIMEOUT_MS = 45_000
 const DEFAULT_FLUSH_TIMEOUT_MS = 3000
 const DEFAULT_RESUME_DELAY_MS = 1000
@@ -96,19 +98,12 @@ export function startHubSyncer(deps: HubSyncerDeps): HubSyncerHandle {
     return run
   }
 
-  // Check activity in the owner process, including the independent agent. Polling
-  // activity every 25 seconds lets an idle machine become active promptly.
-  let lastIntervalAt = Date.now()
-  const tickMs = deps.intervalMs ?? 25_000
+  // Fixed cadence: local changes are pushed from the filesystem watcher, and
+  // the periodic tick is a remote-change pull (or a bounded safety refresh).
+  // No 25s activity polling wakeup.
   const interval = setInterval(() => {
-    let cadence = intervalMs
-    if (deps.intervalMs === undefined && deps.powerMonitor?.getSystemIdleTime) {
-      try { cadence = deps.powerMonitor.getSystemIdleTime() < 120 ? 25_000 : DEFAULT_INTERVAL_MS } catch { /* retain idle cadence */ }
-    }
-    if (Date.now() - lastIntervalAt < cadence) return
-    lastIntervalAt = Date.now()
     void execute('interval', Math.max(flushTimeoutMs, DEFAULT_SYNC_TIMEOUT_MS))
-  }, tickMs)
+  }, intervalMs)
   interval.unref?.()
 
   const onSuspend = () => {
@@ -153,23 +148,71 @@ export function startHubSyncer(deps: HubSyncerDeps): HubSyncerHandle {
 }
 
 /** Refresh separately from the bounded Hub sync; retain only the latest healthy sample. */
-export function createHubQuotaSampler<T>(read: (signal: AbortSignal) => Promise<T | null>, enabled: () => boolean = () => true): {
-  refresh: () => void; latest: () => T | undefined; stop: () => void
+export function createHubQuotaSampler<T>(
+  read: (signal: AbortSignal) => Promise<T | null>,
+  enabled: () => boolean = () => true,
+  options: { minIntervalMs?: number; failureRetryMs?: number; now?: () => number } = {},
+): {
+  refresh: () => void
+  /** Join or start one admitted read, honoring the TTL and failure backoff. */
+  ensure: () => Promise<T | undefined>
+  latest: () => T | undefined
+  stop: () => void
 } {
+  const minIntervalMs = options.minIntervalMs ?? DEFAULT_QUOTA_REFRESH_MS
+  const failureRetryMs = options.failureRetryMs ?? DEFAULT_QUOTA_FAILURE_RETRY_MS
+  const now = options.now ?? Date.now
   let sample: T | undefined
-  let current: AbortController | undefined
+  let lastAttemptAt = Number.NEGATIVE_INFINITY
+  let lastFailed = false
+  let current: Promise<void> | undefined
+  let currentAbort: AbortController | undefined
   let stopped = false
+  const run = (): Promise<T | undefined> => {
+    if (stopped || !enabled()) return Promise.resolve(undefined)
+    if (current) return current.then(() => sample)
+    if (lastAttemptAt !== Number.NEGATIVE_INFINITY) {
+      const elapsed = now() - lastAttemptAt
+      if (elapsed >= 0 && elapsed < (lastFailed ? failureRetryMs : minIntervalMs)) {
+        return Promise.resolve(sample)
+      }
+    }
+    lastAttemptAt = now()
+    const controller = new AbortController()
+    currentAbort = controller
+    let pending: Promise<T | null>
+    try {
+      pending = Promise.resolve(read(controller.signal))
+    } catch {
+      pending = Promise.resolve(null)
+    }
+    const task = pending
+      .then(value => {
+        if (!controller.signal.aborted && value !== null && value !== undefined) {
+          sample = value
+          lastFailed = false
+        } else if (!controller.signal.aborted) {
+          lastFailed = true
+        }
+      })
+      .catch(() => { lastFailed = true })
+      .finally(() => {
+        if (current === task) {
+          current = undefined
+          currentAbort = undefined
+        }
+      })
+    current = task
+    return task.then(() => sample)
+  }
   return {
-    refresh: () => {
-      if (stopped || current || !enabled()) return
-      const controller = new AbortController()
-      current = controller
-      void read(controller.signal).then(value => {
-        if (!controller.signal.aborted && value !== null) sample = value
-      }).catch(() => {}).finally(() => { if (current === controller) current = undefined })
-    },
+    refresh: () => { void run() },
+    ensure: () => run(),
     latest: () => sample,
-    stop: () => { stopped = true; current?.abort() },
+    stop: () => {
+      stopped = true
+      currentAbort?.abort()
+    },
   }
 }
 

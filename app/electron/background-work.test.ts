@@ -94,3 +94,59 @@ it('does not defer an urgent flush behind a foreground query in another process'
     expect(JSON.parse(stdout)).toEqual([['hub', 'sync', '--urgent', '--format', 'json']])
   } finally { end(); foreground.stop(); await rm(home, { recursive: true, force: true }) }
 }, 8000)
+
+
+it('pushes on local filesystem changes and uses cheap remote-only pulls while quiet', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'codeburn-background-watch-'))
+  try {
+    const sessions = path.join(home, 'sessions')
+    await mkdir(sessions, { recursive: true })
+    const manifest = path.join(home, 'watch-roots.json')
+    await writeFile(manifest, JSON.stringify({ version: 1, roots: [sessions] }))
+    const script = `
+      const Module = require('node:module'), fs = require('node:fs'), path = require('node:path')
+      const original = Module._load; const calls = []
+      Module._load = function(id, parent, main) {
+        if (id === './cli' && parent.filename.endsWith('background-work.ts')) return {
+          startHubWhyWorker: () => null,
+          spawnCli: async () => ({}),
+          spawnCliAction: async args => { calls.push(args); return { ok: true, stdout: '{}', stderr: '', code: 0 } },
+        }
+        if (id === './bridge-handlers' && parent.filename.endsWith('background-work.ts')) return { hasConfiguredHubs: () => true }
+        if (id === './quota/antigravity-cli' && parent.filename.endsWith('background-work.ts')) return { fetchAntigravityCliQuota: async () => ({ connection: 'disconnected', details: [] }) }
+        if (id === './quota/zcode' && parent.filename.endsWith('background-work.ts')) return { fetchZcodeQuota: async () => ({ quota: { connection: 'disconnected', details: [] } }) }
+        return original.apply(this, arguments)
+      }
+      const { startBackgroundWork } = require('./electron/background-work.ts')
+      const home = process.env.TEST_HOME
+      const work = startBackgroundWork({
+        home, widgetAvailable: false, immediateSync: true,
+        syncIntervalMs: 120, watchManifestPath: path.join(home, 'watch-roots.json'),
+        changeDebounceMs: 25, minFullSyncGapMs: 0, fullSyncMaxAgeMs: 600000,
+      })
+      const full = () => calls.filter(a => a[0] === 'hub' && a[1] === 'sync' && !a.includes('--remote-only'))
+      const remote = () => calls.filter(a => a.includes('--remote-only'))
+      let stage = 0
+      const timer = setInterval(() => {
+        if (stage === 0 && full().length >= 1 && remote().length >= 1) {
+          stage = 1
+          fs.writeFileSync(path.join(home, 'sessions', 'new.jsonl'), '{}')
+        } else if (stage === 1 && full().length >= 2) {
+          clearInterval(timer); work.stop()
+          process.stdout.write(JSON.stringify({ full: full().length, remote: remote().length, fullArgs: full()[1] }))
+          process.exit(0)
+        }
+      }, 20)
+      setTimeout(() => { clearInterval(timer); work.stop(); process.exit(2) }, 5000)
+    `
+    const result = await run(process.execPath, ['--import', 'tsx', '-e', script], {
+      cwd: process.cwd(), env: { ...process.env, TEST_HOME: home }, timeout: 10000,
+    })
+    const parsed = JSON.parse(result.stdout) as { full: number; remote: number; fullArgs: string[] }
+    expect(parsed.full).toBeGreaterThanOrEqual(2)
+    expect(parsed.remote).toBeGreaterThanOrEqual(1)
+    expect(parsed.fullArgs).toEqual(['hub', 'sync', '--format', 'json'])
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+}, 15000)

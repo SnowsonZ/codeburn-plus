@@ -1,4 +1,4 @@
-import { link, mkdir, mkdtemp, rm, writeFile } from 'fs/promises'
+import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
 
@@ -139,6 +139,47 @@ describe('Orca Codex homes', () => {
       (total, call) => total + call.inputTokens + call.outputTokens + call.cachedInputTokens + call.reasoningTokens,
       0,
     )).toBe(150 + 400 + 250)
+  })
+
+  it('caches rollout identities across discoveries and invalidates a changed rollout', async () => {
+    const primaryHome = join(tmpHome, '.codex')
+    const sharedId = '01a24e79-6789-7dd1-b4bf-e5528b79de9e'
+    const primaryName = `rollout-2026-12-07T11-08-28-${sharedId}.jsonl`
+    const primaryPath = await writeCodexRollout(primaryHome, primaryName, codexSessionLines({ threadId: sharedId }))
+
+    const orcaHome = join(orcaDataRoot(tmpHome), 'codex-runtime-home', 'home')
+    const duplicateDir = join(orcaHome, 'sessions', '2026', '12', '07')
+    await mkdir(duplicateDir, { recursive: true })
+    const duplicatePath = join(duplicateDir, primaryName)
+    await link(primaryPath, duplicatePath)
+
+    const orcaOnlyId = '01a24e76-cb4a-7782-962f-3540548bf00c'
+    const orcaOnlyPath = await writeCodexRollout(
+      orcaHome,
+      'rollout-2026-12-07T11-05-37-01a24e76-cb4a-7782-962f-3540548bf00c.jsonl',
+      codexSessionLines({ threadId: orcaOnlyId }),
+    )
+
+    const provider = createCodexProvider()
+    const first = await provider.discoverSessions()
+    expect(first.map(source => source.path)).toHaveLength(2)
+    expect(first.map(source => source.path)).not.toContain(duplicatePath)
+
+    const cachePath = join(tmpHome, '.cache', 'codeburn', 'codex-rollout-identities.v1.json')
+    const cache = JSON.parse(await readFile(cachePath, 'utf8')) as { version: number; files: Record<string, { threadId?: string }> }
+    expect(cache.version).toBe(1)
+    expect(cache.files[primaryPath]?.threadId).toBe(sharedId)
+    expect(cache.files[orcaOnlyPath]?.threadId).toBe(orcaOnlyId)
+
+    // A second unchanged discovery returns the same sources from the cache.
+    const second = await provider.discoverSessions()
+    expect(second.map(source => source.path)).toEqual(first.map(source => source.path))
+
+    // The cached identity is invalidated when the rollout's first line changes.
+    await writeFile(orcaOnlyPath, codexSessionLines({ threadId: sharedId }).join('\n') + '\n')
+    const third = await provider.discoverSessions()
+    expect(third.map(source => source.path)).not.toContain(orcaOnlyPath)
+    expect(third.map(source => source.path)).toEqual([primaryPath])
   })
 
   it('discovers Orca managed Codex account homes', async () => {

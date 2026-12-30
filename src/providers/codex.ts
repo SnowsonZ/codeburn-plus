@@ -1,4 +1,5 @@
-import { readdir, stat } from 'fs/promises'
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises'
+import { randomBytes } from 'crypto'
 import { createInterface } from 'readline'
 import { basename, join, resolve } from 'path'
 import { homedir } from 'os'
@@ -6,6 +7,7 @@ import { homedir } from 'os'
 import { createTextReadStream, FS_SCAN_CONCURRENCY, mapWithConcurrency, readSessionLines } from '../fs-utils.js'
 import { billableOutputTokens, calculateCost, codexCacheWrites, ownValue, pricingModelAt } from '../models.js'
 import { readCachedCodexResults, writeCachedCodexResults, getCachedCodexProject, fingerprintFile, type CodexFileFingerprint } from '../codex-cache.js'
+import { getCodeburnCacheDir } from '../cache-dir.js'
 import { mergeToolIntervals } from '../codex-throughput.js'
 import { codexReplayNativeToolIdentity, codexReplayResponseIdentity, codexReplayUsageIdentity, isCodexForkReplay, isCodexForkReplayState, loadCodexParentReplayIndex, startCodexForkReplay, type CodexForkReplayState } from '../codex-fork-replay.js'
 import { findRawObjectField, getRawObjectFieldWindow } from '../codex-jsonl-fields.js'
@@ -1787,9 +1789,73 @@ type CodexSourceIdentity = {
   fileId?: string
 }
 
-async function codexSourceIdentity(source: SessionSource): Promise<CodexSourceIdentity> {
-  const parsed = rolloutFileIdentity(source.path)
+type CachedCodexIdentity = {
+  dev: number
+  ino: number
+  mtimeMs: number
+  sizeBytes: number
+  threadId?: string
+  sessionId?: string
+}
+type CodexIdentityCache = {
+  dir: string
+  entries: Record<string, CachedCodexIdentity>
+  seen: Set<string>
+  dirty: boolean
+}
+const CODEX_IDENTITY_CACHE_FILE = 'codex-rollout-identities.v1.json'
+
+async function loadCodexIdentityCache(): Promise<CodexIdentityCache> {
+  const dir = getCodeburnCacheDir()
+  try {
+    const raw = JSON.parse(await readFile(join(dir, CODEX_IDENTITY_CACHE_FILE), 'utf8')) as { version?: unknown; files?: unknown }
+    if (raw?.version === 1 && raw.files && typeof raw.files === 'object' && !Array.isArray(raw.files)) {
+      return { dir, entries: raw.files as Record<string, CachedCodexIdentity>, seen: new Set(), dirty: false }
+    }
+  } catch { /* cold cache */ }
+  return { dir, entries: {}, seen: new Set(), dirty: false }
+}
+
+async function saveCodexIdentityCache(cache: CodexIdentityCache): Promise<void> {
+  if (!cache.dirty) return
+  // Keep only identities observed in this discovery so removed rollouts do not
+  // accumulate forever in the cache file.
+  const files: Record<string, CachedCodexIdentity> = {}
+  for (const path of cache.seen) {
+    const entry = cache.entries[path]
+    if (entry) files[path] = entry
+  }
+  const target = join(cache.dir, CODEX_IDENTITY_CACHE_FILE)
+  const tmp = `${target}.${randomBytes(8).toString('hex')}.tmp`
+  try {
+    await mkdir(cache.dir, { recursive: true, mode: 0o700 })
+    await writeFile(tmp, JSON.stringify({ version: 1, files }), { mode: 0o600 })
+    await rename(tmp, target)
+  } catch {
+    await unlink(tmp).catch(() => {})
+  }
+}
+
+async function codexSourceIdentity(source: SessionSource, cache?: CodexIdentityCache): Promise<CodexSourceIdentity> {
   const info = await stat(source.path).catch(() => null)
+  const cached = cache?.entries[source.path]
+  let parsed: { threadId?: string; sessionId?: string }
+  if (cache && info && cached &&
+      cached.dev === info.dev && cached.ino === info.ino &&
+      cached.mtimeMs === info.mtimeMs && cached.sizeBytes === info.size) {
+    parsed = { ...(cached.threadId ? { threadId: cached.threadId } : {}), ...(cached.sessionId ? { sessionId: cached.sessionId } : {}) }
+  } else {
+    parsed = rolloutFileIdentity(source.path)
+    if (cache) {
+      cache.entries[source.path] = {
+        ...(info ? { dev: info.dev, ino: info.ino, mtimeMs: info.mtimeMs, sizeBytes: info.size } : { dev: 0, ino: 0, mtimeMs: 0, sizeBytes: -1 }),
+        ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+        ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
+      }
+      cache.dirty = true
+    }
+  }
+  if (cache) cache.seen.add(source.path)
   return {
     ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
     ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
@@ -1804,7 +1870,7 @@ type CodexIdentityIndex = {
   fileIds: Set<string>
 }
 
-async function buildCodexIdentityIndex(sources: SessionSource[]): Promise<CodexIdentityIndex> {
+async function buildCodexIdentityIndex(sources: SessionSource[], cache?: CodexIdentityCache): Promise<CodexIdentityIndex> {
   const index: CodexIdentityIndex = {
     threadIds: new Set(),
     sessionIds: new Set(),
@@ -1812,7 +1878,7 @@ async function buildCodexIdentityIndex(sources: SessionSource[]): Promise<CodexI
     fileIds: new Set(),
   }
   for (const source of sources) {
-    const identity = await codexSourceIdentity(source)
+    const identity = await codexSourceIdentity(source, cache)
     if (identity.threadId) index.threadIds.add(identity.threadId)
     else if (identity.sessionId) index.sessionIdsWithoutThread.add(identity.sessionId)
     if (identity.sessionId) index.sessionIds.add(identity.sessionId)
@@ -1831,9 +1897,10 @@ async function buildCodexIdentityIndex(sources: SessionSource[]): Promise<CodexI
 async function dropOrcaDuplicateSources(
   groups: Array<{ home: string; sources: SessionSource[] }>,
   referenceSources: SessionSource[],
+  cache?: CodexIdentityCache,
 ): Promise<SessionSource[]> {
   if (groups.length === 0) return []
-  const reference = await buildCodexIdentityIndex(referenceSources)
+  const reference = await buildCodexIdentityIndex(referenceSources, cache)
   const accepted: SessionSource[] = []
   const seenOrcaFileIds = new Set<string>()
   const seenOrcaThreadIds = new Set<string>()
@@ -1843,7 +1910,7 @@ async function dropOrcaDuplicateSources(
     const groupIdentities: CodexSourceIdentity[] = []
     const groupFileIds = new Set<string>()
     for (const source of group.sources) {
-      const identity = await codexSourceIdentity(source)
+      const identity = await codexSourceIdentity(source, cache)
       const duplicateOfReference =
         (identity.fileId !== undefined && reference.fileIds.has(identity.fileId)) ||
         (identity.threadId !== undefined && (
@@ -1954,7 +2021,10 @@ export function createCodexProvider(
         const discovered = await discoverSessionsInDir(home)
         if (discovered.length > 0) orcaGroups.push({ home, sources: discovered })
       }
-      const orcaSources = await dropOrcaDuplicateSources(orcaGroups, referenceSources)
+      if (orcaGroups.length === 0) return [...local, ...wslSources]
+      const identityCache = await loadCodexIdentityCache()
+      const orcaSources = await dropOrcaDuplicateSources(orcaGroups, referenceSources, identityCache)
+      await saveCodexIdentityCache(identityCache)
       return [...local, ...wslSources, ...orcaSources]
     },
 

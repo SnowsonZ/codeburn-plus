@@ -6,6 +6,7 @@ import { loadPricing } from '../models.js'
 import { registerWithHub } from './auth-store.js'
 import { installHubLaunchAgent, uninstallHubLaunchAgent } from './deploy-templates.js'
 import { MirrorStore } from './mirror-store.js'
+import { writeHubWatchRoots } from './watch-roots.js'
 import { DEFAULT_HUB_HOST, DEFAULT_HUB_PORT, HubServer } from './server.js'
 
 export function registerHubCommands(program: Command): void {
@@ -118,17 +119,23 @@ export function registerHubCommands(program: Command): void {
     .option('--force', 'Ignore stored cursors and perform a full resync')
     .option('--history-from <date>', 'Backfill session details from this local date (YYYY-MM-DD), inclusive')
     .option('--urgent', 'Skip auxiliary collectors for a bounded shutdown sync')
+    .option('--remote-only', 'Only pull remote Hub changes; skip local scanning, collection and push')
     .option('--format <format>', 'Output format: text, json', 'text')
-    .action(async (opts: { force?: boolean; urgent?: boolean; historyFrom?: string; format?: string }) => {
+    .action(async (opts: { force?: boolean; urgent?: boolean; remoteOnly?: boolean; historyFrom?: string; format?: string }) => {
       const { syncOnce } = await import('./client.js')
       // The desktop bounds both periodic and shutdown sync; live pricing is
       // refreshed by status, while sync consumes the disk cache or snapshot.
-      await loadPricing({ allowNetwork: false })
+      if (!opts.remoteOnly) await loadPricing({ allowNetwork: false })
       let antigravityQuota: unknown
       try { antigravityQuota = JSON.parse(process.env.CODEBURN_HUB_ANTIGRAVITY ?? 'null') } catch { /* ignore malformed optional sample */ }
       let zcodeQuota: unknown
       try { zcodeQuota = JSON.parse(process.env.CODEBURN_HUB_ZCODE ?? 'null') } catch { /* ignore malformed optional sample */ }
-      const result = await syncOnce({ force: Boolean(opts.force), urgent: Boolean(opts.urgent), historyFrom: opts.historyFrom, antigravityQuota, zcodeQuota })
+      const result = await syncOnce({ force: Boolean(opts.force), urgent: Boolean(opts.urgent), remoteOnly: Boolean(opts.remoteOnly), historyFrom: opts.historyFrom, antigravityQuota, zcodeQuota })
+      if (!opts.remoteOnly && !opts.urgent && !opts.historyFrom && !result.skipped) {
+        // Publish the provider roots so the resident background owner can push
+        // local changes on filesystem events instead of polling a full scan.
+        await writeHubWatchRoots().catch(() => {})
+      }
       if (opts.format === 'json') {
         console.log(JSON.stringify(result, null, 2))
         if (!result.ok) process.exitCode = 1

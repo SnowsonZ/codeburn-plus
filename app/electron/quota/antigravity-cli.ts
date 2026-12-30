@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { lstatSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import path from 'node:path'
@@ -6,7 +7,7 @@ import path from 'node:path'
 import type { QuotaProvider, QuotaWindow } from './types'
 
 const MAX_OUTPUT_BYTES = 256 * 1024
-const ATTEMPT_TIMEOUT_MS = 25_000
+const ATTEMPT_TIMEOUT_MS = 10_000
 const USAGE_ARGS = ['usage', '--json']
 const USAGE_COUNTER_SCHEMAS = [
   ['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'reasoning_output_tokens'],
@@ -165,6 +166,7 @@ export function createAntigravityCliReader({
   executable = installedExecutable, run = runCli, timeoutMs = ATTEMPT_TIMEOUT_MS,
 }: Partial<Options> = {}): (signal?: AbortSignal, joinCurrentRead?: boolean) => Promise<QuotaWindow[] | null> {
   let inFlight: Promise<QuotaWindow[] | null> | null = null
+  let helpCache: { key: string; supported: boolean } | null = null
   return async (parent, joinCurrentRead = false) => {
     // Widgets require a read owned by their current round. Plans can wait for
     // the same read-only command if a round admitted it first.
@@ -191,7 +193,25 @@ export function createAntigravityCliReader({
         try {
           const file = await executable()
           signal.throwIfAborted()
-          if (!file || !supportsUsage(await run(file, ['--help'], signal))) return []
+          if (!file) return []
+          // The --help capability probe is per installed binary; cache it by
+          // path + stat identity so a 5-minute quota refresh spawns one CLI
+          // process, not two, while a replaced binary is re-probed.
+          let info: ReturnType<typeof lstatSync> | null = null
+          try { info = lstatSync(file) } catch { /* absent or fake test path: probe every time */ }
+          let supported: boolean
+          if (info) {
+            const helpKey = `${file}\0${info.mtimeMs}\0${info.size}`
+            if (helpCache?.key === helpKey) {
+              supported = helpCache.supported
+            } else {
+              supported = supportsUsage(await run(file, ['--help'], signal))
+              helpCache = { key: helpKey, supported }
+            }
+          } else {
+            supported = supportsUsage(await run(file, ['--help'], signal))
+          }
+          if (!supported) return []
           signal.throwIfAborted()
           const output = await run(file, [...USAGE_ARGS], signal)
           signal.throwIfAborted()
