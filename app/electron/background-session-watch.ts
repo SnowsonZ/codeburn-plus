@@ -28,25 +28,35 @@ export function isRelevantSessionEvent(
   root: string,
   filename: string | Buffer | null,
   names: ReadonlySet<string> | null,
-  stat: (path: string) => { isDirectory(): boolean; isFile(): boolean } = statSync,
+  stat: (path: string) => { isDirectory(): boolean; isFile(): boolean; size?: number } = statSync,
 ): boolean {
   const raw = typeof filename === 'string' ? filename : null
   if (!raw) return false
   const normalized = raw.replace(/\\/g, '/')
   const base = path.posix.basename(normalized)
   if (!base || base.endsWith('-shm')) return false
+  const full = path.join(root, raw)
+  let info: ReturnType<typeof stat> | null = null
+  try {
+    info = stat(full)
+  } catch { /* deleted/renamed: classify by extension below */ }
+  // A non-empty WAL is a real write. A missing or zero-byte WAL is a transient
+  // sidecar some tools create and remove (Antigravity's `agy usage` touches its
+  // conversation DBs on every quota query), or a leftover from a read-only
+  // open; it carries no rows to sync and must not invalidate the session cache.
+  if (base.endsWith('-wal')) {
+    return !!info && info.isFile() && typeof info.size === 'number' && info.size > 0
+  }
   if (names) {
     return names.has(base) || [...names].some(target => base === `${target}-wal` || base === `${target}-journal`)
   }
-  const full = path.join(root, raw)
-  try {
-    const info = stat(full)
+  if (info) {
     if (info.isDirectory()) return false
     if (info.isFile()) return true
-  } catch { /* deleted/renamed: classify by file shape below */ }
-  // A deleted session file (or WAL/journal) has an extension; a deleted
-  // directory typically does not. Prefer missing an exotic extensionless
-  // delete (the periodic full sweep catches it) over firing on dir churn.
+  }
+  // A deleted session file (or journal) has an extension; a deleted directory
+  // typically does not. Prefer missing an exotic extensionless delete (the
+  // periodic full sweep catches it) over firing on dir churn.
   return base.includes('.')
 }
 

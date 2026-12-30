@@ -1,9 +1,9 @@
 import { createRequire } from 'node:module'
 import { spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs'
+import { accessSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, readSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
-import { join, sep } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { getCodeburnCacheDir } from './cache-dir.js'
@@ -259,9 +259,16 @@ function unlinkQuietly(path: string): void {
   }
 }
 
+function copyDatabaseFile(sourcePath: string, destinationPath: string): void {
+  // APFS/Btrfs clones make the 400MB+ ledger copies instant and free of
+  // duplicate disk blocks; unsupported filesystems transparently fall back to
+  // a regular copy.
+  copyFileSync(sourcePath, destinationPath, constants.COPYFILE_FICLONE)
+}
+
 function copyOptionalFile(sourcePath: string, destinationPath: string): boolean {
   try {
-    copyFileSync(sourcePath, destinationPath)
+    copyDatabaseFile(sourcePath, destinationPath)
     return true
   } catch (err) {
     if (errorCode(err) === 'ENOENT') return false
@@ -349,7 +356,7 @@ function readOnlyCachePath(sourcePath: string, fingerprint: DatabaseFingerprint)
   const tempBase = `${cachePath}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`
   const tempWal = tempBase + '-wal'
   try {
-    copyFileSync(sourcePath, tempBase)
+    copyDatabaseFile(sourcePath, tempBase)
     const copiedWal = copyOptionalFile(sourcePath + '-wal', tempWal)
 
     // Do not publish a cache made from a moving database. A live WAL writer will
@@ -371,13 +378,52 @@ function readOnlyCachePath(sourcePath: string, fingerprint: DatabaseFingerprint)
   }
 }
 
-function openReadonlyCache(path: string, originalError: unknown): DatabaseSyncInstance {
+function sourceParentReadOnly(path: string): boolean {
+  try {
+    accessSync(dirname(path), constants.W_OK)
+    return false
+  } catch {
+    return true
+  }
+}
+
+function openImmutable(path: string): DatabaseSyncInstance | null {
+  if (!sqliteSupportsUriFilenames() || DatabaseSync === null) return null
+  try {
+    return new DatabaseSync(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true })
+  } catch {
+    return null
+  }
+}
+
+/// SQLite's header records WAL mode in the file format read/write version bytes
+/// (offsets 18 and 19, value 2). Only WAL-mode databases need `-wal`/`-shm`
+/// sidecars on a plain read-only open; rollback-journal databases open in place
+/// without creating files, and an immutable WAL open would bypass their file
+/// locks, so both kinds must keep their ordinary lock semantics.
+function sqliteHeaderUsesWal(path: string): boolean {
+  let fd: number | undefined
+  try {
+    fd = openSync(path, 'r')
+    const header = Buffer.alloc(20)
+    const bytes = readSync(fd, header, 0, 20, 0)
+    return bytes >= 20 && (header[18] === 2 || header[19] === 2)
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+function openReadonlyCache(path: string, originalError: unknown, knownFingerprint?: DatabaseFingerprint): DatabaseSyncInstance {
   const Driver = DatabaseSync
   if (Driver === null) throw new Error(getSqliteLoadError())
 
   let fingerprint: DatabaseFingerprint
   try {
-    fingerprint = fingerprintDatabase(path)
+    fingerprint = knownFingerprint ?? fingerprintDatabase(path)
   } catch {
     // Preserve the original SQLite error when the source disappeared or became
     // inaccessible between the failed query and the fallback probe.
@@ -533,18 +579,46 @@ export function openDatabase(path: string): SqliteDatabase {
   }
   assertDatabaseReadable(path)
 
-  let db: DatabaseSyncInstance
+  // Never open the source file directly when it exists: even a read-only
+  // SQLite connection to a WAL-mode database creates `-wal`/`-shm` beside it
+  // (and may rewrite the `-shm`), which modifies the user's directory and makes
+  // file watchers observe our own read as a data change. An absent or empty
+  // `-wal` holds no frames, so an immutable URI reads in place with no sidecar
+  // files; a non-empty WAL (whose rows must stay visible) goes through a cache
+  // copy. Only a path we cannot stat falls through to SQLite so the caller gets
+  // the original open error.
+  let db: DatabaseSyncInstance | undefined
   let fallbackUsed = false
+  let fingerprint: DatabaseFingerprint | null = null
+  let walMode = false
   try {
+    fingerprint = fingerprintDatabase(path)
+    walMode = sqliteHeaderUsesWal(path)
+  } catch {
     db = new DatabaseSync(path, { readOnly: true })
-  } catch (err) {
-    if (!isSqliteSidecarError(err)) throw err
-    fallbackUsed = true
-    db = openReadonlyCache(path, err)
-    warnSqliteReadonlyOnce(path)
   }
+  if (db === undefined && fingerprint !== null) {
+    if (!walMode) {
+      try {
+        db = new DatabaseSync(path, { readOnly: true })
+      } catch (err) {
+        if (!isSqliteSidecarError(err)) throw err
+        db = openReadonlyCache(path, err, fingerprint)
+        fallbackUsed = true
+        if (sourceParentReadOnly(path)) warnSqliteReadonlyOnce(path)
+      }
+    } else {
+      if (fingerprint.walBytes === 0) db = openImmutable(path) ?? undefined
+      if (db === undefined) {
+        db = openReadonlyCache(path, new Error('unable to open database file'), fingerprint)
+        fallbackUsed = true
+      }
+      if (sourceParentReadOnly(path)) warnSqliteReadonlyOnce(path)
+    }
+  }
+  let active = db!
   try {
-    db.exec?.('PRAGMA busy_timeout = 1000')
+    active.exec?.('PRAGMA busy_timeout = 1000')
   } catch {
     // Best effort. Some Node sqlite builds may not expose exec on DatabaseSync.
   }
@@ -552,28 +626,28 @@ export function openDatabase(path: string): SqliteDatabase {
   return {
     query<T extends Row = Row>(sql: string, params: unknown[] = []): T[] {
       try {
-        return db.prepare(sql).all(...params) as T[]
+        return active.prepare(sql).all(...params) as T[]
       } catch (err) {
         if (!isSqliteSidecarError(err)) throw err
         if (fallbackUsed) throw err
         fallbackUsed = true
         try {
-          db.close()
+          active.close()
         } catch {
           // The failed connection may already have been closed by node:sqlite.
         }
-        db = openReadonlyCache(path, err)
-        warnSqliteReadonlyOnce(path)
+        active = openReadonlyCache(path, err)
+        if (sourceParentReadOnly(path)) warnSqliteReadonlyOnce(path)
         try {
-          db.exec?.('PRAGMA busy_timeout = 1000')
+          active.exec?.('PRAGMA busy_timeout = 1000')
         } catch {
           // Best effort, matching the direct-open path above.
         }
-        return db.prepare(sql).all(...params) as T[]
+        return active.prepare(sql).all(...params) as T[]
       }
     },
     close() {
-      db.close()
+      active.close()
     },
   }
 }

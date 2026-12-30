@@ -20,6 +20,7 @@ import { suppressProjectFilterWarnings } from './project-filter-warnings.js'
 import { isPathBlocked } from './sqlite.js'
 import { codexSessionIndexFingerprint } from './codex-session-index.js'
 import { MirrorStore } from './hub/mirror-store.js'
+import { narrowProviderWatchRoots } from './hub/watch-roots.js'
 
 // ---------------------------------------------------------------------------
 // codeburn serve --stdio: a resident query server for the desktop app.
@@ -663,6 +664,15 @@ async function startRootWatchers(onChange: () => void = () => {}): Promise<RootW
     // produced, on every request, forever. Real writes still land in the
     // database or its WAL, both of which stay watched.
     if (name?.endsWith('-shm')) return
+    if (name?.endsWith('-wal')) {
+      // Antigravity's `agy usage` touches conversation DBs on every quota
+      // query, creating and removing empty WAL sidecars. Only a WAL that
+      // actually exists with frames is a real session write.
+      try {
+        const info = statSync(join(root, name))
+        if (!info.isFile() || info.size === 0) return
+      } catch { return }
+    }
     lastEventAt = Date.now()
     onChange()
     if (!name) { unscopedAt = lastEventAt; return }
@@ -688,7 +698,12 @@ async function startRootWatchers(onChange: () => void = () => {}): Promise<RootW
     for (const provider of providers) {
       if (!provider.probeRoots) continue
       try {
-        for (const root of await provider.probeRoots()) roots.add(root.path)
+        const discovered = (await provider.probeRoots()).map(root => root.path)
+        // Watch only the files/directories that actually carry session data:
+        // OpenCode's shell output, logs, snapshots and tool-output churn under
+        // its data dir, which would invalidate every request while the agent
+        // is merely writing its own command output.
+        for (const root of await narrowProviderWatchRoots(provider.name, discovered)) roots.add(root)
       } catch {
         // An unknown probe result could hide an existing input root, so no
         // global all-roots-quiet claim is safe for this watcher generation.

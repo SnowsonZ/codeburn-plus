@@ -186,18 +186,40 @@ function readValue(dbPath: string): number {
   }
 }
 
+function sourceFiles(): Record<string, { size: number; mtimeMs: number; ino: number }> {
+  return Object.fromEntries(
+    readdirSync(sourceRoot).sort().map(name => {
+      const st = statSync(join(sourceRoot, name))
+      return [name, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino }]
+    }),
+  )
+}
+
 describe('SQLite read-only parent fallback', () => {
-  it('keeps the existing writable-parent open behaviour', () => {
+  it('reads without creating sidecars even when the parent is writable', () => {
     const dbPath = join(sourceRoot, 'state.vscdb')
     createClosedWalDatabase(dbPath)
     expect(existsSync(dbPath + '-wal')).toBe(false)
     expect(existsSync(dbPath + '-shm')).toBe(false)
+    const before = sourceFiles()
 
     expect(readValue(dbPath)).toBe(1)
 
-    expect(existsSync(dbPath + '-wal')).toBe(true)
-    expect(existsSync(dbPath + '-shm')).toBe(true)
-    expect(cachedDatabaseFiles()).toEqual([])
+    expect(sourceFiles()).toEqual(before)
+    expect(existsSync(dbPath + '-wal')).toBe(false)
+    expect(existsSync(dbPath + '-shm')).toBe(false)
+    expect(cachedDatabaseFiles()).toHaveLength(sqliteSupportsUriFilenames() ? 0 : 1)
+  })
+
+  it('leaves source -wal/-shm untouched when reading a live WAL database', () => {
+    const dbPath = join(sourceRoot, 'state.vscdb')
+    createOpenWalDatabase(dbPath)
+    const before = sourceFiles()
+
+    expect(readValue(dbPath)).toBe(1)
+
+    expect(sourceFiles()).toEqual(before)
+    expect(cachedDatabaseFiles()).toHaveLength(1)
   })
 
   it('reads a read-only parent with no -wal, in place where it can and by copy where it cannot', ({ skip }) => {
@@ -217,13 +239,15 @@ describe('SQLite read-only parent fallback', () => {
     expect(cachedDatabaseFiles()).toHaveLength(sqliteSupportsUriFilenames() ? 0 : 1)
   })
 
-  it('opens directly when a read-only parent already has WAL sidecars', ({ skip }) => {
+  it('reads through a cache copy when a read-only parent already has WAL sidecars', ({ skip }) => {
     const dbPath = join(sourceRoot, 'state.vscdb')
     createOpenWalDatabase(dbPath)
+    const before = sourceFiles()
     if (!makeSourceParentReadOnly(skip)) return
 
     expect(readValue(dbPath)).toBe(1)
-    expect(cachedDatabaseFiles()).toEqual([])
+    expect(sourceFiles()).toEqual(before)
+    expect(cachedDatabaseFiles()).toHaveLength(1)
   })
 
   it('reads un-checkpointed WAL rows when the parent is read-only and the -shm is absent', ({ skip }) => {
