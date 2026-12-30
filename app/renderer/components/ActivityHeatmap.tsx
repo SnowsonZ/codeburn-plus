@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import { ChartTip } from './ChartTip'
 import { localeTag, t } from '../i18n'
@@ -6,7 +6,7 @@ import { formatCount, formatUsd } from '../lib/format'
 import { dataStartKey, localDateKey } from '../lib/period'
 import type { DailyHistoryEntry } from '../lib/types'
 
-type HeatmapDay = {
+type HeatmapDayBase = {
   date: string
   cost: number
   calls: number
@@ -15,6 +15,13 @@ type HeatmapDay = {
   // True for days that predate the first recorded day: a zero here is unknown,
   // not a real zero, so it renders as "no data" rather than a currency zero.
   noData: boolean
+}
+
+type HeatmapDay = HeatmapDayBase & {
+  dateLabel: string
+  ariaLabel: string
+  costLabel: string
+  callsLabel: string
 }
 
 /** Cell box and gutter, in CSS px — must match `.ov-heat-cell` / `.ov-heatmap-cells`. */
@@ -51,7 +58,7 @@ function intensityLevel(cost: number, maxCost: number): number {
   return 4
 }
 
-function buildHeatmapDays(daily: DailyHistoryEntry[], now: Date, weeks: number): HeatmapDay[] {
+function buildHeatmapDays(daily: DailyHistoryEntry[], now: Date, weeks: number): HeatmapDayBase[] {
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
   const startOfWeek = new Date(today)
   startOfWeek.setDate(today.getDate() - today.getDay())
@@ -87,13 +94,25 @@ function buildHeatmapDays(daily: DailyHistoryEntry[], now: Date, weeks: number):
   })
 }
 
+function formatHeatmapDays(days: HeatmapDayBase[], locale: string): HeatmapDay[] {
+  const dates = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', year: 'numeric' })
+  const noDataAria = t('shared.chart.noDataAria')
+  const futureAria = t('shared.chart.futureDayAria')
+  return days.map(day => {
+    const dateLabel = dates.format(dateFromKey(day.date))
+    const costLabel = day.isFuture || day.noData ? '' : formatUsd(day.cost)
+    const callsLabel = day.isFuture || day.noData ? '' : formatCount(day.calls, 'call')
+    const ariaLabel = `${dateLabel}: ${day.noData ? noDataAria : day.isFuture ? futureAria : `${costLabel}, ${callsLabel}`}`
+    return { ...day, dateLabel, ariaLabel, costLabel, callsLabel }
+  })
+}
+
 export function ActivityHeatmap({ daily, bare = false }: { daily: DailyHistoryEntry[]; bare?: boolean }) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const locale = localeTag()
-  const dates = useMemo(() => new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', year: 'numeric' }), [locale])
-  const formatDate = (key: string) => dates.format(dateFromKey(key))
   const [weeks, setWeeks] = useState(MAX_WEEKS)
-  const days = useMemo(() => buildHeatmapDays(daily, new Date(), weeks), [daily, weeks])
+  const days = useMemo(() => formatHeatmapDays(buildHeatmapDays(daily, new Date(), weeks), locale), [daily, weeks, locale])
+  const weekdayLabels = useMemo(() => weekdays(), [locale])
   const monthMarkers = useMemo(() => {
     const markers: Array<{ key: string; label: string; week: number }> = []
     const seen = new Set<string>()
@@ -118,6 +137,8 @@ export function ActivityHeatmap({ daily, bare = false }: { daily: DailyHistoryEn
     [daily],
   )
   const [tip, setTip] = useState<{ day: HeatmapDay; x: number; y: number } | null>(null)
+  const showTip = useCallback((day: HeatmapDay, x: number, y: number) => setTip({ day, x, y }), [])
+  const hideTip = useCallback(() => setTip(null), [])
 
   // Draw only as many week columns as the slot can hold, right-anchored on the
   // current week, so the grid never scrolls and never hides its newest days.
@@ -141,11 +162,11 @@ export function ActivityHeatmap({ daily, bare = false }: { daily: DailyHistoryEn
       <span className="r ov-active-days">{t(activeDays === 1 ? 'shared.heatmap.activeDayCount.one' : 'shared.heatmap.activeDayCount.other', { count: activeDays })}</span>
     </div>
   )
-  const grid = (
+  const grid = useMemo(() => (
     <div className="ov-heatmap-frame">
       <div className="ov-heatmap-corner" aria-hidden="true" />
       <div className="ov-heatmap-labels" aria-label={t('shared.heatmap.weekdayLabelsAria')}>
-        {weekdays().map((weekday, index) => (
+        {weekdayLabels.map((weekday, index) => (
           <span key={index}>{index === 1 || index === 3 || index === 5 ? weekday : ''}</span>
         ))}
       </div>
@@ -163,30 +184,30 @@ export function ActivityHeatmap({ daily, bare = false }: { daily: DailyHistoryEn
                 role="gridcell"
                 key={day.date}
                 className={`ov-heat-cell heat-level-${day.level}${day.isFuture ? ' future' : ''}${day.noData ? ' nodata' : ''}`}
-                aria-label={`${formatDate(day.date)}: ${day.noData ? t('shared.chart.noDataAria') : day.isFuture ? t('shared.chart.futureDayAria') : `${formatUsd(day.cost)}, ${formatCount(day.calls, 'call')}`}`}
+                aria-label={day.ariaLabel}
                 data-date={day.date}
                 data-cost={day.cost}
                 data-active={!day.isFuture && !day.noData && day.cost > 0 ? 'true' : 'false'}
-                onMouseEnter={event => setTip({ day, x: event.clientX, y: event.clientY })}
-                onMouseMove={event => setTip({ day, x: event.clientX, y: event.clientY })}
-                onMouseLeave={() => setTip(null)}
+                onMouseEnter={event => showTip(day, event.clientX, event.clientY)}
+                onMouseLeave={hideTip}
               />
             ))}
           </div>
         </div>
       </div>
     </div>
-  )
-  const tooltip = tip
+  ), [days, monthMarkers, weekdayLabels, showTip, hideTip])
+  const tipDay = tip ? days.find(day => day.date === tip.day.date) ?? tip.day : null
+  const tooltip = tip && tipDay
     ? (
         <ChartTip x={tip.x} y={tip.y}>
-          <div className="chart-tip-d">{formatDate(tip.day.date)}</div>
-          {tip.day.noData ? (
+          <div className="chart-tip-d">{tipDay.dateLabel}</div>
+          {tipDay.noData ? (
             <div className="chart-tip-s">{t('shared.chart.noData')}</div>
           ) : (
             <>
-              <div className="chart-tip-v">{tip.day.isFuture ? t('shared.chart.futureDay') : formatUsd(tip.day.cost)}</div>
-              <div className="chart-tip-s">{tip.day.isFuture ? t('shared.chart.noActivityYet') : formatCount(tip.day.calls, 'call')}</div>
+              <div className="chart-tip-v">{tipDay.isFuture ? t('shared.chart.futureDay') : tipDay.costLabel}</div>
+              <div className="chart-tip-s">{tipDay.isFuture ? t('shared.chart.noActivityYet') : tipDay.callsLabel}</div>
             </>
           )}
         </ChartTip>

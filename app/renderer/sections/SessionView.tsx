@@ -224,7 +224,7 @@ function SpendChart({ why, flagged, selected, onSelect }: { why: SessionWhy; fla
               className={`sv-bar${flagged.has(turn.i) ? ' flag' : ''}${selected === turn.i ? ' sel' : ''}`}
               aria-label={t('sessions.why.chart.barLabel', { turn: turn.i, amount: formatUsd(turn.cost + turn.helperCost) })}
               onClick={() => onSelect(turn.i)}
-              onMouseMove={e => setTip({ x: e.clientX, y: e.clientY, turn })}
+              onMouseEnter={e => setTip({ x: e.clientX, y: e.clientY, turn })}
               onMouseLeave={() => setTip(null)}
             >
               <i className="own" style={{ height: `${turn.cost / top * 100}%` }} />

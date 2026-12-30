@@ -117,8 +117,17 @@ export function contiguousDailyWindow(daily: DailyHistoryEntry[], fromKey: strin
   return out
 }
 
+const chartDateCache = new Map<string, string>()
+
 /** Format a local date key for compact chart-axis labels such as "Jul 1". */
 export function formatChartDate(dateKey: string): string {
+  const locale = localeTag()
+  const cacheKey = `${locale}|${dateKey}`
+  const cached = chartDateCache.get(cacheKey)
+  if (cached !== undefined) return cached
   const [year, month, day] = dateKey.split('-').map(Number)
-  return new Date(year, month - 1, day).toLocaleString(localeTag(), { month: 'short', day: 'numeric' })
+  const label = new Date(year, month - 1, day).toLocaleString(locale, { month: 'short', day: 'numeric' })
+  if (chartDateCache.size >= 2048) chartDateCache.clear()
+  chartDateCache.set(cacheKey, label)
+  return label
 }

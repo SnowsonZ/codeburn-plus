@@ -843,10 +843,35 @@ function DailyChart({ daily, dataStart = null, animateKey = '', onSelectDay, buc
   const ticks = tickIndexes.map(index => daily[index])
   const [tip, setTip] = useState<{ day: ChartDay; x: number; y: number } | null>(null)
   const chartRef = useRef<HTMLDivElement>(null)
+  const locale = localeTag()
   // Desktop switches show this chart both before and after validation.
   // Starting the columns at zero twice hides the readings during the handoff.
   useBarGrowIn(chartRef, '.col', [animateKey], !codeburn.onDataChanged)
   const columnCentre = (index: number) => ((index + 0.5) / Math.max(1, daily.length)) * 100
+  const barNodes = useMemo(() => daily.map(day => {
+    const noData = isNoData(day)
+    // A day with recorded activity is a drill-through entry: clicking it
+    // opens the sessions that were active that day (sessions started
+    // earlier included, within the source's day granularity).
+    const drillable = !noData && (day.cost > 0 || day.calls > 0) && onSelectDay !== undefined
+    return (
+      <button
+        type="button"
+        aria-label={`${spanLabel(day)}: ${noData ? t('overview.chart.noDataAria') : formatUsd(day.cost)}${drillable ? ` — ${t('overview.chart.viewSessionsAria')}` : ''}`}
+        className={`col${day.date === todayKey && !noData ? ' hi' : ''}${noData ? ' nodata' : ''}`}
+        key={day.date}
+        style={{ height: `${axisMax > 0 ? Math.max(2, (day.cost / axisMax) * 100) : 2}%`, minWidth: `${bars.minWidth}px` }}
+        data-date={day.date}
+        data-cost={day.cost}
+        data-calls={day.calls}
+        data-led={day.topModels[0]?.name ?? ''}
+        data-nodata={noData ? 'true' : 'false'}
+        onMouseEnter={event => setTip({ day, x: event.clientX, y: event.clientY })}
+        onMouseLeave={() => setTip(null)}
+        onClick={drillable ? () => onSelectDay!(day.days ?? [day.date]) : undefined}
+      />
+    )
+  }), [daily, dataStart, todayKey, axisMax, bars.minWidth, onSelectDay, locale])
 
   return (
     <>
@@ -859,31 +884,7 @@ function DailyChart({ daily, dataStart = null, animateKey = '', onSelectDay, buc
               : null))}
           </div>
           <div className="chart" ref={chartRef} style={{ gap: `${bars.gap}px` }}>
-            {daily.map(day => {
-              const noData = isNoData(day)
-              // A day with recorded activity is a drill-through entry: clicking it
-              // opens the sessions that were active that day (sessions started
-              // earlier included, within the source's day granularity).
-              const drillable = !noData && (day.cost > 0 || day.calls > 0) && onSelectDay !== undefined
-              return (
-                <button
-                  type="button"
-                  aria-label={`${spanLabel(day)}: ${noData ? t('overview.chart.noDataAria') : formatUsd(day.cost)}${drillable ? ` — ${t('overview.chart.viewSessionsAria')}` : ''}`}
-                  className={`col${day.date === todayKey && !noData ? ' hi' : ''}${noData ? ' nodata' : ''}`}
-                  key={day.date}
-                  style={{ height: `${axisMax > 0 ? Math.max(2, (day.cost / axisMax) * 100) : 2}%`, minWidth: `${bars.minWidth}px` }}
-                  data-date={day.date}
-                  data-cost={day.cost}
-                  data-calls={day.calls}
-                  data-led={day.topModels[0]?.name ?? ''}
-                  data-nodata={noData ? 'true' : 'false'}
-                  onMouseEnter={event => setTip({ day, x: event.clientX, y: event.clientY })}
-                  onMouseMove={event => setTip({ day, x: event.clientX, y: event.clientY })}
-                  onMouseLeave={() => setTip(null)}
-                  onClick={drillable ? () => onSelectDay!(day.days ?? [day.date]) : undefined}
-                />
-              )
-            })}
+            {barNodes}
           </div>
           {peak && peak.cost > 0 && (
             <span className="chart-peak-guide" aria-hidden="true" style={{ bottom: `${(peak.cost / axisMax) * 100}%`, left: `${columnCentre(peakIndex)}%` }} />

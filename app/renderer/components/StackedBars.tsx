@@ -70,7 +70,6 @@ export function StackedBars({ daily, fallbackLabel, animateKey = '', dataStart =
               aria-label={noData ? `${day.date}, ${t('shared.chart.noDataAria')}` : `${day.date}, ${formatUsd(day.cost)}`}
               title={noData ? `${day.date} · ${t('shared.chart.noData')}` : `${day.date} · ${formatUsd(day.cost)}`}
               onMouseEnter={event => setTip({ day, x: event.clientX, y: event.clientY })}
-              onMouseMove={event => setTip({ day, x: event.clientX, y: event.clientY })}
               onMouseLeave={() => setTip(null)}
             >
               {noData ? (

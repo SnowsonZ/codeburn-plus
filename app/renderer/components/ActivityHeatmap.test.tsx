@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { fireEvent, render } from '@testing-library/react'
+import { act, fireEvent, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { DailyHistoryEntry } from '../lib/types'
 import { ActivityHeatmap } from './ActivityHeatmap'
+import { setCurrentLocale } from '../i18n'
 
 function entry(date: string, cost: number, calls: number): DailyHistoryEntry {
   return { date, cost, savingsUSD: 0, calls, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, topModels: [] }
@@ -72,5 +73,47 @@ describe('ActivityHeatmap active-days caption', () => {
     }
     expect(weekColumns.size).toBeGreaterThan(1)
     expect([...counts]).toEqual(['4 active days'])
+  })
+})
+
+describe('ActivityHeatmap hover cost', () => {
+  it('precomputes cell labels instead of re-formatting on hover movement', () => {
+    const daily = [entry('2026-07-10', 4, 20), entry('2026-07-15', 6, 30)]
+    const countSpy = vi.spyOn(Number.prototype, 'toLocaleString')
+    try {
+      const { container } = render(<ActivityHeatmap daily={daily} />)
+      const initialCalls = countSpy.mock.calls.length
+      const cells = [...container.querySelectorAll('.ov-heat-cell')]
+      fireEvent.mouseEnter(cells[0]!, { clientX: 10, clientY: 10 })
+      fireEvent.mouseMove(cells[0]!, { clientX: 12, clientY: 11 })
+      fireEvent.mouseEnter(cells[1]!, { clientX: 30, clientY: 10 })
+      fireEvent.mouseMove(cells[1]!, { clientX: 32, clientY: 12 })
+      expect(countSpy.mock.calls.length).toBe(initialCalls)
+    } finally {
+      countSpy.mockRestore()
+    }
+  })
+})
+
+describe('ActivityHeatmap locale changes while hovered', () => {
+  it('re-renders the open tooltip and aria labels in the new language without remounting', () => {
+    const daily = [entry('2026-07-10', 4, 20), entry('2026-07-15', 6, 30)]
+    setCurrentLocale('en')
+    try {
+      const { container, rerender } = render(<ActivityHeatmap daily={daily} />)
+      const cell = container.querySelector('[data-date="2026-07-12"]')!
+      fireEvent.mouseEnter(cell, { clientX: 20, clientY: 20 })
+      expect(document.querySelector('.chart-tip-d')).toHaveTextContent('Jul 12, 2026')
+      expect(cell.getAttribute('aria-label')).toContain('Jul 12, 2026')
+
+      act(() => {
+        setCurrentLocale('zh-CN')
+        rerender(<ActivityHeatmap daily={daily} />)
+      })
+      expect(document.querySelector('.chart-tip-d')).toHaveTextContent('2026年7月12日')
+      expect(container.querySelector('[data-date="2026-07-12"]')!.getAttribute('aria-label')).toContain('2026年7月12日')
+    } finally {
+      setCurrentLocale('en')
+    }
   })
 })

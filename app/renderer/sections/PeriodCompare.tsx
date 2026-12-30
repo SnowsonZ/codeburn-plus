@@ -482,7 +482,6 @@ function DayBarsCard({ report }: { report: PeriodDiffReport }) {
               key={index}
               aria-label={slotLabel(index)}
               onMouseEnter={event => setTip({ index, x: event.clientX, y: event.clientY })}
-              onMouseMove={event => setTip({ index, x: event.clientX, y: event.clientY })}
               onMouseLeave={() => setTip(null)}
             >{bar('A', index)}{bar('B', index)}</button>
           ))}
