@@ -26,6 +26,38 @@ describe('background GUI reopen', () => {
       else process.env.ELECTRON_RUN_AS_NODE = old
     }
   })
+  it('opens the exact packaged macOS bundle through independent LaunchServices', () => {
+    const executable = '/Applications/CodeBurn BigModel.app/Contents/MacOS/CodeBurn'
+    launchGui(true, 'darwin', executable)
+    const [file, args, options] = spawn.mock.calls.at(-1)! as unknown as [string, string[], { env: NodeJS.ProcessEnv; detached: boolean; stdio: string }]
+    expect(file).toBe('/usr/bin/open')
+    expect(args).toEqual(['-n', '-g', '-a', '/Applications/CodeBurn BigModel.app'])
+    expect(options.detached).toBe(true)
+    expect(options.stdio).toBe('ignore')
+  })
+  it('retains direct launch for development, non-macOS and an unexpected bundle path', () => {
+    for (const [packaged, platform, executable] of [
+      [false, 'darwin', '/Applications/Electron.app/Contents/MacOS/Electron'],
+      [true, 'linux', '/opt/CodeBurn/CodeBurn'],
+      [true, 'darwin', '/tmp/CodeBurn'],
+    ] as const) {
+      launchGui(packaged, platform, executable)
+      const [file, args] = spawn.mock.calls.at(-1)! as unknown as [string, string[]]
+      expect(file).toBe(executable)
+      expect(args).toEqual([])
+    }
+  })
+  it('allows a later independent retry if LaunchServices cannot spawn, without a direct GUI fallback', () => {
+    const executable = '/Applications/CodeBurn.app/Contents/MacOS/CodeBurn'
+    spawn.mockImplementationOnce(() => { throw new Error('unavailable') })
+    const before = spawn.mock.calls.length
+    expect(() => launchGui(true, 'darwin', executable)).not.toThrow()
+    expect(spawn.mock.calls.length).toBe(before + 1)
+    launchGui(true, 'darwin', executable)
+    const [file, args] = spawn.mock.calls.at(-1)! as unknown as [string, string[]]
+    expect(file).toBe('/usr/bin/open')
+    expect(args).toEqual(['-n', '-g', '-a', '/Applications/CodeBurn.app'])
+  })
   it('focuses the existing window, or creates one after it was closed', () => {
     const create = vi.fn()
     const win = { isMinimized: () => true, restore: vi.fn(), focus: vi.fn() }
