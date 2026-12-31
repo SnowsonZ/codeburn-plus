@@ -50,7 +50,7 @@ describe('widget single-process usage reports', () => {
     await writeFile(join(tempHome, 'placeholder'), '').catch(() => undefined)
     const now = new Date()
     const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 12)
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 1)
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
     await writeRollout(tempHome, '01a50000-0000-7000-8000-000000000001', yesterday, 100, 20)
     await writeRollout(tempHome, '01a50000-0000-7000-8000-000000000002', today, 300, 40)
 
