@@ -97,3 +97,5 @@ One line per file in this directory, recursively.
 
 - [sync/README.md](sync/README.md) — Push your AI usage telemetry to a shared backend so teams can track adoption, budgets, and ROI across developers.
 - [sync/DEVELOPER.md](sync/DEVELOPER.md) — Architecture, protocol, server contract, and testing for `codeburn sync`.
+
+- [iphone-quota-bridge.md](iphone-quota-bridge.md) — iPhone Scriptable 桥接稳定部署、更新回滚与隔离测试。
