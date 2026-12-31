@@ -56,7 +56,7 @@ describe('T2.3 CLI --device and --account flags', () => {
       mkdirSync(cfgDir, { recursive: true })
       writeFileSync(
         join(cfgDir, 'config.json'),
-        JSON.stringify({ hubs: [{ id: 'home', name: 'Home', url: 'https://home.tailnet.ts.net' }] }),
+        JSON.stringify({ hubs: [{ id: 'home', name: 'Home', url: 'https://hub.example.com' }] }),
       )
       const out = execFileSync(
         process.execPath,
