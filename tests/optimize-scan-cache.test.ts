@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { clearScanFileMemo, scanAndDetect } from '../src/optimize.js'
 import type { ProjectSummary } from '../src/types.js'
+import { setHome } from './setup/home.js'
 
 function tinyProject(cost = 1): ProjectSummary {
   const session = {
@@ -49,14 +50,16 @@ const transcript = (ts: string): string => [
 describe('optimize transcript scan fingerprint cache', () => {
   let root: string
   let previousHome: string | undefined
+  let previousUserProfile: string | undefined
   let previousCache: string | undefined
 
   beforeEach(() => {
     clearScanFileMemo()
     root = mkdtempSync(join(tmpdir(), 'codeburn-scan-cache-'))
     previousHome = process.env['HOME']
+    previousUserProfile = process.env['USERPROFILE']
     previousCache = process.env['CODEBURN_CACHE_DIR']
-    process.env['HOME'] = root
+    setHome(root)
     process.env['CODEBURN_CACHE_DIR'] = join(root, 'cache')
     mkdirSync(join(root, '.claude', 'projects', 'app'), { recursive: true })
   })
@@ -65,12 +68,15 @@ describe('optimize transcript scan fingerprint cache', () => {
     clearScanFileMemo()
     if (previousHome === undefined) delete process.env['HOME']
     else process.env['HOME'] = previousHome
+    if (previousUserProfile === undefined) delete process.env['USERPROFILE']
+    else process.env['USERPROFILE'] = previousUserProfile
     if (previousCache === undefined) delete process.env['CODEBURN_CACHE_DIR']
     else process.env['CODEBURN_CACHE_DIR'] = previousCache
     rmSync(root, { recursive: true, force: true })
   })
 
   it('reuses the aggregated scan by corpus fingerprint and invalidates when a transcript changes', async () => {
+    expect(homedir()).toBe(root)
     const file = join(root, '.claude', 'projects', 'app', 'session.jsonl')
     writeFileSync(file, transcript('2026-08-20T10:00:00.000Z'))
     const range = {
