@@ -1,21 +1,14 @@
 name: Pull request gate
 
-# Three checks when a pull request is opened or reopened, all skipped for
-# repository admins and bots. Each closes the PR with a note; reopening after
-# the fix is the intended path. Runs on pull_request_target so it can act on
-# PRs from forks; it never checks out or runs the PR's code.
-#
-# 1. The description must say what the change is: an untouched template closes.
-# 2. A first-time contributor's PR over 300 changed lines must reference an
-#    issue, so large work is discussed before it is written.
-# 3. A contributor may have at most five pull requests open at once.
-
+# Advisory contribution checks. Invalid PRs fail the check with guidance, but
+# are never automatically closed or commented on. Maintainers review the check
+# and workflow changes before merging. No PR checkout or privileged token.
 on:
-  pull_request_target:
-    types: [opened, reopened]
+  pull_request:
+    types: [opened, reopened, edited, synchronize, ready_for_review]
 
 permissions:
-  pull-requests: write
+  pull-requests: read
 
 jobs:
   gate:
@@ -27,43 +20,45 @@ jobs:
             const maxOpen = 5
             const bigChange = 300
             const { owner, repo } = context.repo
-            const pr = context.payload.pull_request
-            const author = pr.user.login
-            if (pr.user.type === 'Bot') return
-            const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: author })
-            if (perm.permission === 'admin') return
+            const number = Number(context.payload.number ?? context.payload.pull_request?.number ?? /^refs\/pull\/(\d+)\/merge$/.exec(context.ref)?.[1])
+            if (!Number.isSafeInteger(number) || number < 1) throw new Error('Cannot identify pull request.')
 
-            const close = async (body) => {
-              await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body })
-              await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'closed' })
+            // Fetch authoritative current metadata, including additions/deletions;
+            // do not rely on the fork event payload or the actor who edited it.
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number })
+            if (pr.state !== 'open' || pr.user.type === 'Bot' || pr.author_association === 'OWNER') return
+            const author = pr.user.login
+            if (['MEMBER', 'COLLABORATOR'].includes(pr.author_association)) {
+              const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: author })
+              if (perm.permission === 'admin') return
             }
 
-            // 1. Description filled in. The template's Summary section, minus its
-            // HTML comments, must contain something.
+            // 1. Description filled in. Exclude the template's HTML comments.
             const body = pr.body ?? ''
             const summary = (body.split(/^## Testing/m)[0] ?? '').replace(/^## Summary/m, '').replace(/<!--[\s\S]*?-->/g, '').trim()
             if (summary.length < 12) {
-              await close('Closing for now: the description is still the template. Fill in what this change does and why under "Summary", then reopen. A couple of sentences is enough.')
+              core.setFailed('Fill in what this change does and why under "Summary", then the check will run again.')
               return
             }
 
-            // 2. Large first-time PRs need an issue behind them.
+            // 2. Large first-time PRs need an issue reference.
             const firstTimer = ['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER', 'NONE'].includes(pr.author_association)
-            const size = (pr.additions ?? 0) + (pr.deletions ?? 0)
-            // An issue reference: `#123` standing alone (not a hex colour or a heading), or an issue URL.
-            const linksIssue = /(^|[\s(])#\d{2,}\b|github\.com\/[^\s]+\/issues\/\d+/.test(body)
+            const size = pr.additions + pr.deletions
+            if (firstTimer && (![pr.additions, pr.deletions].every(n => Number.isSafeInteger(n) && n >= 0) || !Number.isSafeInteger(size))) throw new Error('Cannot verify changed-line count.')
+            const linksIssue = /(^|[\s(])#\d+\b|github\.com\/[^\s]+\/issues\/\d+/.test(body.replace(/<!--[\s\S]*?-->/g, ''))
             if (firstTimer && size > bigChange && !linksIssue) {
-              await close(`Closing for now: this is your first pull request here and it changes ${size} lines with no issue behind it. Open an issue describing the change first so we can agree on the shape before the work is written, then reopen this with the issue number in the description. Small fixes do not need this.`)
+              core.setFailed(`This first pull request changes ${size} lines; link the issue discussing this change in the description.`)
               return
             }
 
-            // 3. Open-PR cap.
-            const { data: open } = await github.rest.search.issuesAndPullRequests({
-              q: `repo:${owner}/${repo} is:pr is:open author:${author}`,
-              per_page: 100,
-            })
-            const others = open.items.filter(i => i.number !== pr.number).sort((a, b) => a.number - b.number)
-            if (others.length >= maxOpen) {
-              const list = others.map(i => `#${i.number}`).join(', ')
-              await close(`Closing for now: you already have ${others.length} pull requests open (${list}), and we review at most ${maxOpen} per contributor at a time. Reopen this one when one of them is merged or closed. Issues are always welcome.`)
+            // 3. Preserve the five-open-PR cap without search-index lag.
+            const others = new Set()
+            for await (const { data } of github.paginate.iterator(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 })) {
+              for (const item of data) {
+                if (item.number !== pr.number && item.user?.login.toLowerCase() === author.toLowerCase()) others.add(item.number)
+                if (others.size >= maxOpen) {
+                  core.setFailed(`You already have at least ${maxOpen} other open pull requests. Close or merge one, then re-run this check.`)
+                  return
+                }
+              }
             }
