@@ -31,7 +31,7 @@ describe('multi-device config and daily-cache schema', () => {
     await saveConfig({
       deviceName: 'MacBook Pro',
       hubs: [
-        { id: 'home', name: 'Home Intel Mac', url: 'https://home.tailnet.ts.net', fingerprint: 'abcdef123456' },
+        { id: 'home', name: 'Home Intel Mac', url: 'https://hub.example.com', fingerprint: 'abcdef123456' },
       ],
       accountRules: [
         {
@@ -56,7 +56,7 @@ describe('multi-device config and daily-cache schema', () => {
     const loaded = await readConfig()
     expect(loaded.deviceName).toBe('MacBook Pro')
     expect(loaded.hubs).toEqual([
-      { id: 'home', name: 'Home Intel Mac', url: 'https://home.tailnet.ts.net', fingerprint: 'abcdef123456' },
+      { id: 'home', name: 'Home Intel Mac', url: 'https://hub.example.com', fingerprint: 'abcdef123456' },
     ])
     expect(loaded.accountRules?.[0]?.modelPrefix).toBe('claude-')
     expect(loaded.accountAliases?.['a1b2c3d4e5f6']).toBe('Personal Codex')

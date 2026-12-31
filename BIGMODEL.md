@@ -58,7 +58,7 @@ node mac/Widgets/set-finish.mjs dark
 需要已有 macOS 小组件版、Node.js、Xcode 和已联网的 Tailscale。先打开 CodeBurn 并添加过一个 Mac 小组件，让应用开始写入快照。在 Tailscale 中启用 MagicDNS 和 HTTPS，挑选一个空闲的 HTTPS 端口，避免覆盖同机已有的 Serve 服务。
 
 ```sh
-node ios/scriptable/install-mac.mjs https://device.tailnet.ts.net
+node ios/scriptable/install-mac.mjs https://host.example.ts.net
 tailscale serve --bg --https=443 http://127.0.0.1:37461
 ```
 

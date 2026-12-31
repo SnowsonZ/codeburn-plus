@@ -332,7 +332,7 @@ function client(settings, diskFiles = new Map()) {
     { agentIds, quotaAgentIds, settings, FileManager: { local: () => disk }, Request })
   return { api, pending, urls, diskFiles }
 }
-const settings = { endpoint: 'https://host.ts.net/codeburn-quota', accessKey: 'not-a-secret' }
+const settings = { endpoint: 'https://host.example.com/codeburn-quota', accessKey: 'not-a-secret' }
 const ok = body => ({ code: 200, body })
 
 test('coherent shared widgets reject legacy and partial generations and retain last-known whole generation', async () => {
@@ -352,7 +352,7 @@ test('coherent shared widgets reject legacy and partial generations and retain l
   assert.equal(trend.data.day, old.usage.day)
   assert.equal(trend.updatedAt, oldStamp)
   assert.equal(new Set(c.urls).size, 1)
-  assert.equal(c.urls[0], 'https://host.ts.net/codeburn-snapshot?v=3')
+  assert.equal(c.urls[0], 'https://host.example.com/codeburn-snapshot?v=3')
 })
 
 test('older concurrent responses or same-stamp conflicts do not replace a newer complete snapshot', async () => {
@@ -374,8 +374,8 @@ test('older concurrent responses or same-stamp conflicts do not replace a newer 
 })
 
 test('unauthorized never falls back; different configured hosts do not share cache', async () => {
-  const c = client({ ...settings, endpoint: 'https://a-b.ts.net/codeburn-quota' })
-  const other = client({ ...settings, endpoint: 'https://a.b.ts.net/codeburn-quota' }, c.diskFiles)
+  const c = client({ ...settings, endpoint: 'https://a-b.example.com/codeburn-quota' })
+  const other = client({ ...settings, endpoint: 'https://a.b.example.com/codeburn-quota' }, c.diskFiles)
   c.pending.push(ok(fixture(oldStamp)), { code: 401, body: {} })
   await c.api.loadData('quota')
   assert.equal((await c.api.loadData('quota')).data, null)
